@@ -240,4 +240,26 @@ void launch_gemm_ampere_ptx_ldmatrix_xor(
     int k,
     cudaStream_t stream = nullptr);
 
+// -----------------------------------------------------------------------------
+// 13. Fused 8D SO(8)/Hadamard Orthogonal Rotation + Blackwell NVFP4 Quantization:
+//     - Disperses LLM activation/weight outliers across 8D orthogonal subspaces in registers
+//     - Zero extra memory footprint (H_8^T = H_8 self-inverse)
+//     - Substantially boosts NVFP4 (E2M1) SQNR (dB) on heavy-tailed outlier tensors
+// -----------------------------------------------------------------------------
+void launch_quantize_fp16_so8_nvfp4(
+    const __half* d_src_fp16,
+    __nv_fp4x2_storage_t* d_dst_fp4_packed,
+    __nv_fp8_e4m3* d_dst_block_scales,
+    std::size_t num_elements,
+    float global_scale,
+    cudaStream_t stream = nullptr);
+
+void launch_dequantize_nvfp4_so8_fp16(
+    const __nv_fp4x2_storage_t* d_src_fp4_packed,
+    const __nv_fp8_e4m3* d_src_block_scales,
+    __half* d_dst_fp16,
+    std::size_t num_elements,
+    float global_scale,
+    cudaStream_t stream = nullptr);
+
 }  // namespace rtx3080

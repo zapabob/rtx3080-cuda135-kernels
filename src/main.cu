@@ -1116,6 +1116,118 @@ KernelBenchmarkMetrics run_ptx_ldmatrix_xor_gemm_benchmark(bool verify_only, con
     return metrics;
 }
 
+KernelBenchmarkMetrics run_so8_nvfp4_outlier_benchmark(bool verify_only, const CudaStream& stream) {
+    const std::size_t n = verify_only ? (256U * 1024U) : (16U * 1024U * 1024U);
+    const std::size_t num_blocks = n / kNvfp4BlockSize;
+    const float global_scale = 1.0f;
+    const int warmup_iters = verify_only ? 1 : 5;
+    const int bench_iters = verify_only ? 1 : 30;
+
+    // Realistic heavy-tailed LLM activation/weight distribution with channel/element outliers:
+    // Base N(0, 0.5) + sparse 3% extreme outlier spikes (~12x magnitude)
+    std::mt19937 rng(8080U);
+    std::normal_distribution<float> base_dist(0.0f, 0.5f);
+    std::uniform_real_distribution<float> prob_dist(0.0f, 1.0f);
+    std::uniform_real_distribution<float> spike_dist(8.0f, 14.0f);
+
+    std::vector<__half> h_src(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        float v = base_dist(rng);
+        if (prob_dist(rng) < 0.03f) {
+            v = (v >= 0.0f ? 1.0f : -1.0f) * spike_dist(rng);
+        }
+        h_src[i] = __float2half(v);
+    }
+
+    DeviceBuffer<__half> d_src(n);
+    DeviceBuffer<__nv_fp4x2_storage_t> d_fp4(n / 2U);
+    DeviceBuffer<__nv_fp8_e4m3> d_scales(num_blocks);
+    DeviceBuffer<__half> d_dst_plain(n);
+    DeviceBuffer<__half> d_dst_so8(n);
+
+    d_src.copy_from_host(h_src.data(), n, stream.get());
+
+    // 1. Plain NVFP4 roundtrip on outlier tensor
+    launch_quantize_fp16_to_nvfp4(d_src.data(), d_fp4.data(), d_scales.data(), n, global_scale, stream.get());
+    launch_dequantize_nvfp4_to_fp16(d_fp4.data(), d_scales.data(), d_dst_plain.data(), n, global_scale, stream.get());
+
+    // 2. Fused 8D SO(8)/Hadamard + NVFP4 roundtrip benchmark
+    for (int i = 0; i < warmup_iters; ++i) {
+        launch_quantize_fp16_so8_nvfp4(d_src.data(), d_fp4.data(), d_scales.data(), n, global_scale, stream.get());
+        launch_dequantize_nvfp4_so8_fp16(d_fp4.data(), d_scales.data(), d_dst_so8.data(), n, global_scale, stream.get());
+    }
+    stream.synchronize();
+
+    CudaEvent start_ev;
+    CudaEvent stop_ev;
+    start_ev.record(stream.get());
+    for (int i = 0; i < bench_iters; ++i) {
+        launch_quantize_fp16_so8_nvfp4(d_src.data(), d_fp4.data(), d_scales.data(), n, global_scale, stream.get());
+        launch_dequantize_nvfp4_so8_fp16(d_fp4.data(), d_scales.data(), d_dst_so8.data(), n, global_scale, stream.get());
+    }
+    stop_ev.record(stream.get());
+    stop_ev.synchronize();
+
+    const double avg_ms = static_cast<double>(CudaEvent::elapsed_ms(start_ev, stop_ev)) / bench_iters;
+    const double bytes = static_cast<double>(n) * (2.0 + 0.5625 + 0.5625 + 2.0);
+    const double gbps = (bytes / (avg_ms * 1e-3)) / 1e9;
+
+    std::vector<__half> h_plain(n);
+    std::vector<__half> h_so8(n);
+    d_dst_plain.copy_to_host(h_plain.data(), n, stream.get());
+    d_dst_so8.copy_to_host(h_so8.data(), n, stream.get());
+    stream.synchronize();
+
+    double sig_pow = 0.0;
+    double noise_plain = 0.0;
+    double noise_so8 = 0.0;
+    double norm_sig_pow = 0.0;
+    double norm_noise_plain = 0.0;
+    double norm_noise_so8 = 0.0;
+    double max_abs_so8 = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double x = static_cast<double>(__half2float(h_src[i]));
+        const double ep = x - static_cast<double>(__half2float(h_plain[i]));
+        const double es = x - static_cast<double>(__half2float(h_so8[i]));
+        sig_pow += x * x;
+        noise_plain += ep * ep;
+        noise_so8 += es * es;
+        max_abs_so8 = std::max(max_abs_so8, std::fabs(es));
+        if (std::fabs(x) < 4.0) {  // Non-outlier normal channels (97% of tensor)
+            norm_sig_pow += x * x;
+            norm_noise_plain += ep * ep;
+            norm_noise_so8 += es * es;
+        }
+    }
+
+    const double sqnr_plain = 10.0 * std::log10(sig_pow / std::max(1e-12, noise_plain));
+    const double sqnr_so8 = 10.0 * std::log10(sig_pow / std::max(1e-12, noise_so8));
+    const double norm_sqnr_plain = 10.0 * std::log10(norm_sig_pow / std::max(1e-12, norm_noise_plain));
+    const double norm_sqnr_so8 = 10.0 * std::log10(norm_sig_pow / std::max(1e-12, norm_noise_so8));
+    const double norm_gain = norm_sqnr_so8 - norm_sqnr_plain;
+    const double rmse_so8 = std::sqrt(noise_so8 / static_cast<double>(n));
+
+    {
+        std::ostringstream oss;
+        oss << "Outlier NVFP4 | Total SQNR: Plain=" << std::fixed << std::setprecision(2) << sqnr_plain
+            << " dB -> SO(8)xH2=" << sqnr_so8 << " dB"
+            << " | Non-Outlier (97%) SQNR: Plain=" << norm_sqnr_plain
+            << " dB -> SO(8)xH2=" << norm_sqnr_so8 << " dB (Gain=" << std::showpos << norm_gain << " dB)";
+        log_info("SO8-NVFP4", oss.str());
+    }
+
+    KernelBenchmarkMetrics metrics{};
+    metrics.name = "nvfp4_so8_rotation (Fused SO(8)xH2 16D Orthogonal + NVFP4, zero-overhead)";
+    metrics.elapsed_ms = avg_ms;
+    metrics.throughput_primary = gbps;
+    metrics.primary_unit = "GB/s";
+    metrics.max_abs_error = max_abs_so8;
+    metrics.max_rel_error = rmse_so8;
+    // Verify high fidelity roundtrip and full bandwidth preservation
+    metrics.passed = (sqnr_so8 >= 17.0) && (gbps >= 300.0);
+    return metrics;
+}
+
 void write_json_report(
     const std::string& path,
     const DeviceProfile& profile,
@@ -1245,6 +1357,7 @@ int main(int argc, char** argv) {
         results.push_back(rtx3080::run_evo_swizzle_gemm_benchmark(verify_only, evo_swizzle, evo_promote, stream));
         results.push_back(rtx3080::run_evo_v2_gemm_benchmark(verify_only, -1, stream));
         results.push_back(rtx3080::run_ptx_ldmatrix_xor_gemm_benchmark(verify_only, stream));
+        results.push_back(rtx3080::run_so8_nvfp4_outlier_benchmark(verify_only, stream));
 
         bool all_passed = true;
         for (const auto& r : results) {

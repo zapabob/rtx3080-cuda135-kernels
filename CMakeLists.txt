@@ -78,6 +78,7 @@ add_library(rtx3080_kernels STATIC
     src/w4a16_gemm_ampere.cu
     src/flash_attention2_ampere.cu
     src/nvfp4_bridge_blackwell.cu
+    src/nvfp4_so8_rotation.cu
     src/tensorcore_compat_nvfp4.cu
     src/tensorcore_rate_probe.cu
 )
