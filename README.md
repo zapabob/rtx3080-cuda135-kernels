@@ -28,6 +28,10 @@ NVIDIA **GeForce RTX 3080 (`sm_86`)** を **CUDA Toolkit 13.5** でカーネル�
 | `src/warp_compute_cuda135.cu` | CUDA 13.5 `__sincos2pif` 組込み関数（CUDA 12.x は `sincospif` 自動フォールバック）+ ネイティブ Warp-Aggregated Atomics |
 | `src/nvfp4_bridge_blackwell.cu` | Blackwell NVFP4 (`E2M1` + 16要素 FP8 `E4M3` ブロックスケール) 双方向変換 (`FP16 ↔ NVFP4`, SQNR `20.44 dB`, `397.2 GB/s`) |
 | `src/tensorcore_compat_nvfp4.cu` | Ampere `sm_86` / Turing `sm_75` ↔ Blackwell `sm_120a` NVFP4 互換 Tensor Core GEMM（単一チェックポイント＆単一 API） |
+| `src/tensorcore_rate_probe.cu` | FP16/BF16/TF32 (FP32累積) Tensor Core 飽和プローブ（`gpu-unlock` 適用前後の 0.5×→1.0× 解放状態を自動判定） |
+| `third_party/gpu-unlock` | [`zapabob/gpu-unlock`](https://github.com/zapabob/gpu-unlock) サブモジュール（Linux 専用 DKMS / GPL-2.0-only。GeForce RTX 20/30/40 の FP32 累積 Tensor Core 2× 解放） |
+
+詳細は [docs/GPU_UNLOCK_INTEGRATION.md](docs/GPU_UNLOCK_INTEGRATION.md) および [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
 
 ## ビルド・検証手順
 

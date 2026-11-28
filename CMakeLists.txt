@@ -69,12 +69,14 @@ endif()
 
 add_library(rtx3080_kernels STATIC
     src/gemm_ampere_wmma_async.cu
+    src/gemm_ampere_fp16acc_promoted.cu
     src/memory_bound_ampere.cu
     src/warp_compute_cuda135.cu
     src/w4a16_gemm_ampere.cu
     src/flash_attention2_ampere.cu
     src/nvfp4_bridge_blackwell.cu
     src/tensorcore_compat_nvfp4.cu
+    src/tensorcore_rate_probe.cu
 )
 
 target_include_directories(rtx3080_kernels

@@ -715,6 +715,99 @@ KernelBenchmarkMetrics run_nvfp4_tensorcore_compat_benchmark(bool verify_only, c
     return metrics;
 }
 
+KernelBenchmarkMetrics run_fp16acc_promoted_gemm_benchmark(bool verify_only, const CudaStream& stream) {
+    const int m = verify_only ? 512 : 2048;
+    const int n = verify_only ? 512 : 2048;
+    const int k = verify_only ? 512 : 2048;
+    const int warmup_iters = verify_only ? 1 : 5;
+    const int bench_iters = verify_only ? 1 : 20;
+
+    std::mt19937 rng(42U);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    std::vector<__half> h_a(static_cast<std::size_t>(m) * k);
+    std::vector<__half> h_b(static_cast<std::size_t>(k) * n);
+    for (auto& v : h_a) v = __float2half(dist(rng));
+    for (auto& v : h_b) v = __float2half(dist(rng));
+
+    DeviceBuffer<__half> d_a(h_a.size());
+    DeviceBuffer<__half> d_b(h_b.size());
+    DeviceBuffer<float> d_c(static_cast<std::size_t>(m) * n);
+    DeviceBuffer<float> d_c_ref(static_cast<std::size_t>(m) * n);
+
+    d_a.copy_from_host(h_a.data(), h_a.size(), stream.get());
+    d_b.copy_from_host(h_b.data(), h_b.size(), stream.get());
+
+    CublasHandle cublas;
+    cublas.set_stream(stream.get());
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    RTX3080_CUBLAS_CHECK(cublasGemmEx(
+        cublas.get(),
+        CUBLAS_OP_N,
+        CUBLAS_OP_N,
+        n,
+        m,
+        k,
+        &alpha,
+        d_b.data(),
+        CUDA_R_16F,
+        n,
+        d_a.data(),
+        CUDA_R_16F,
+        k,
+        &beta,
+        d_c_ref.data(),
+        CUDA_R_32F,
+        n,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+    for (int i = 0; i < warmup_iters; ++i) {
+        launch_gemm_ampere_fp16acc_promoted(d_a.data(), d_b.data(), d_c.data(), m, n, k, stream.get());
+    }
+    stream.synchronize();
+
+    CudaEvent start_ev;
+    CudaEvent stop_ev;
+    start_ev.record(stream.get());
+    for (int i = 0; i < bench_iters; ++i) {
+        launch_gemm_ampere_fp16acc_promoted(d_a.data(), d_b.data(), d_c.data(), m, n, k, stream.get());
+    }
+    stop_ev.record(stream.get());
+    stop_ev.synchronize();
+
+    const double avg_ms = static_cast<double>(CudaEvent::elapsed_ms(start_ev, stop_ev)) / bench_iters;
+    const double flops = 2.0 * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k);
+    const double tflops = (flops / (avg_ms * 1e-3)) / 1e12;
+
+    std::vector<float> h_c(d_c.size());
+    std::vector<float> h_ref(d_c_ref.size());
+    d_c.copy_to_host(h_c.data(), h_c.size(), stream.get());
+    d_c_ref.copy_to_host(h_ref.data(), h_ref.size(), stream.get());
+    stream.synchronize();
+
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    for (std::size_t i = 0; i < h_c.size(); ++i) {
+        const double diff = std::fabs(static_cast<double>(h_c[i]) - static_cast<double>(h_ref[i]));
+        const double denom = std::max(1.0, std::fabs(static_cast<double>(h_ref[i])));
+        max_abs = std::max(max_abs, diff);
+        max_rel = std::max(max_rel, diff / denom);
+    }
+
+    KernelBenchmarkMetrics metrics{};
+    metrics.name = "gemm_ampere_fp16acc_promoted (Windows 2x Full-Rate FP16-acc + FP32 Promotion)";
+    metrics.elapsed_ms = avg_ms;
+    metrics.throughput_primary = tflops;
+    metrics.primary_unit = "TFLOPS";
+    metrics.max_abs_error = max_abs;
+    metrics.max_rel_error = max_rel;
+    // FP16 inner accumulation with 128-K FP32 promotion maintains < 5e-2 abs error vs pure FP32-acc
+    metrics.passed = (max_abs < 5e-2) && (max_rel < 2e-2);
+    return metrics;
+}
+
 void write_json_report(
     const std::string& path,
     const DeviceProfile& profile,
@@ -813,6 +906,18 @@ int main(int argc, char** argv) {
         }
 
         rtx3080::CudaStream stream;
+        const auto tc_rate = rtx3080::run_tensorcore_rate_probe(verify_only, stream.get());
+        {
+            std::ostringstream oss;
+            oss << "FP16(acc16)=" << std::fixed << std::setprecision(2) << tc_rate.fp16_acc_fp16_tflops << " TFLOPS"
+                << " | FP16(acc32)=" << tc_rate.fp16_acc_fp32_tflops << " TFLOPS"
+                << " | BF16(acc32)=" << tc_rate.bf16_acc_fp32_tflops << " TFLOPS"
+                << " | TF32(acc32)=" << tc_rate.tf32_acc_fp32_tflops << " TFLOPS"
+                << " | Ratio(acc32/acc16)=" << std::setprecision(3) << tc_rate.fp32_to_fp16_ratio
+                << " | Status=" << tc_rate.status_label;
+            rtx3080::log_info("TCRateProbe", oss.str());
+        }
+
         std::vector<rtx3080::KernelBenchmarkMetrics> results;
         results.push_back(rtx3080::run_gemm_benchmark(verify_only, stream));
         results.push_back(rtx3080::run_memory_bound_benchmark(verify_only, false, stream));
@@ -822,6 +927,7 @@ int main(int argc, char** argv) {
         results.push_back(rtx3080::run_flash_attention2_benchmark(verify_only, stream));
         results.push_back(rtx3080::run_nvfp4_bridge_benchmark(verify_only, stream));
         results.push_back(rtx3080::run_nvfp4_tensorcore_compat_benchmark(verify_only, stream));
+        results.push_back(rtx3080::run_fp16acc_promoted_gemm_benchmark(verify_only, stream));
 
         bool all_passed = true;
         for (const auto& r : results) {

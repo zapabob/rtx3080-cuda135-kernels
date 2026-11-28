@@ -159,4 +159,38 @@ void launch_nvfp4_tensorcore_gemm(
     int k,
     cudaStream_t stream = nullptr);
 
+// -----------------------------------------------------------------------------
+// 8. Tensor Core FP32-Accumulate Rate Probe (gpu-unlock Before/After Diagnostic):
+//    - Measures peak FP16-acc vs FP16/BF16/TF32 (FP32-acc) Tensor Core saturation
+//    - Detects GeForce half-rate cap (~0.50x) vs full-rate unlocked (~1.00x)
+// -----------------------------------------------------------------------------
+struct TensorCoreRateProbeResult {
+    double fp16_acc_fp16_tflops{0.0};
+    double fp16_acc_fp32_tflops{0.0};
+    double bf16_acc_fp32_tflops{0.0};
+    double tf32_acc_fp32_tflops{0.0};
+    double fp32_to_fp16_ratio{0.0};
+    bool full_rate_fp32_acc_detected{false};
+    const char* status_label{""};
+};
+
+TensorCoreRateProbeResult run_tensorcore_rate_probe(
+    bool verify_only,
+    cudaStream_t stream = nullptr);
+
+// -----------------------------------------------------------------------------
+// 9. Windows-Friendly Full-Rate (2x) GeForce Tensor Core GEMM:
+//    - Uses FULL-RATE FP16-accumulate Tensor Core (uncapped on stock Windows GeForce)
+//    - Promotes FP16 partial sums to FP32 master accumulators every 128 K-elements
+//      to prevent overflow/drift while achieving up to 2x throughput without kernel drivers
+// -----------------------------------------------------------------------------
+void launch_gemm_ampere_fp16acc_promoted(
+    const __half* d_a,
+    const __half* d_b,
+    float* d_c,
+    int m,
+    int n,
+    int k,
+    cudaStream_t stream = nullptr);
+
 }  // namespace rtx3080
