@@ -1358,6 +1358,103 @@ KernelBenchmarkMetrics run_so8t_triality_benchmark(bool verify_only, const CudaS
     return metrics;
 }
 
+KernelBenchmarkMetrics run_so8t_octonion_tc_gemm_benchmark(bool verify_only, const CudaStream& stream) {
+    // M = 2048 tokens, D_in = 2048 (256 octonions), D_out = 2048 (256 octonions)
+    // Global weight size: ONLY 256*256*8*2B = 1.0 MB (vs 8.0 MB dense FP16!)
+    const int m = verify_only ? 256 : 2048;
+    const int in_groups = verify_only ? 64 : 256;
+    const int out_groups = verify_only ? 64 : 256;
+    const int k = in_groups * 8;
+    const int n = out_groups * 8;
+    const int warmup_iters = verify_only ? 1 : 5;
+    const int bench_iters = verify_only ? 1 : 30;
+
+    std::mt19937 rng(8088U);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+    std::vector<__half> h_x(static_cast<std::size_t>(m) * k);
+    std::vector<__half> h_w(static_cast<std::size_t>(out_groups) * in_groups * 8);
+    for (auto& v : h_x) v = __float2half(dist(rng));
+    for (auto& v : h_w) v = __float2half(dist(rng));
+
+    DeviceBuffer<__half> d_x(h_x.size());
+    DeviceBuffer<__half> d_w(h_w.size());
+    DeviceBuffer<float> d_y(static_cast<std::size_t>(m) * n);
+
+    d_x.copy_from_host(h_x.data(), h_x.size(), stream.get());
+    d_w.copy_from_host(h_w.data(), h_w.size(), stream.get());
+
+    for (int i = 0; i < warmup_iters; ++i) {
+        launch_so8t_octonion_tc_gemm(d_x.data(), d_w.data(), d_y.data(), m, in_groups, out_groups, stream.get());
+    }
+    stream.synchronize();
+
+    CudaEvent start_ev;
+    CudaEvent stop_ev;
+    start_ev.record(stream.get());
+    for (int i = 0; i < bench_iters; ++i) {
+        launch_so8t_octonion_tc_gemm(d_x.data(), d_w.data(), d_y.data(), m, in_groups, out_groups, stream.get());
+    }
+    stop_ev.record(stream.get());
+    stop_ev.synchronize();
+
+    const double avg_ms = static_cast<double>(CudaEvent::elapsed_ms(start_ev, stop_ev)) / bench_iters;
+    const double flops = 2.0 * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k);
+    const double tflops = (flops / (avg_ms * 1e-3)) / 1e12;
+
+    std::vector<float> h_y(d_y.size());
+    d_y.copy_to_host(h_y.data(), h_y.size(), stream.get());
+    stream.synchronize();
+
+    // Verify first 2 rows against exact FP64 CPU Octonion multiplication
+    static constexpr int kHostOctA[8][8] = {
+        {0, 1, 2, 3, 4, 5, 6, 7}, {1, 0, 3, 2, 5, 4, 7, 6},
+        {2, 3, 0, 1, 6, 7, 4, 5}, {3, 2, 1, 0, 7, 6, 5, 4},
+        {4, 5, 6, 7, 0, 1, 2, 3}, {5, 4, 7, 6, 1, 0, 3, 2},
+        {6, 7, 4, 5, 2, 3, 0, 1}, {7, 6, 5, 4, 3, 2, 1, 0},
+    };
+    static constexpr double kHostOctS[8][8] = {
+        { 1, -1, -1, -1, -1, -1, -1, -1}, { 1,  1, -1,  1, -1,  1,  1, -1},
+        { 1,  1,  1, -1, -1, -1,  1,  1}, { 1, -1,  1,  1, -1,  1, -1,  1},
+        { 1,  1,  1,  1,  1, -1, -1, -1}, { 1, -1,  1, -1,  1,  1,  1, -1},
+        { 1, -1, -1,  1,  1, -1,  1,  1}, { 1,  1, -1, -1,  1,  1, -1,  1},
+    };
+
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    const int check_m = std::min(m, 2);
+    for (int row = 0; row < check_m; ++row) {
+        for (int og = 0; og < out_groups; ++og) {
+            for (int col = 0; col < 8; ++col) {
+                double ref = 0.0;
+                for (int ig = 0; ig < in_groups; ++ig) {
+                    const std::size_t xb = static_cast<std::size_t>(row) * k + ig * 8;
+                    const std::size_t wb = (static_cast<std::size_t>(og) * in_groups + ig) * 8;
+                    for (int b = 0; b < 8; ++b) {
+                        const int a = kHostOctA[col][b];
+                        ref += kHostOctS[col][b] * static_cast<double>(__half2float(h_x[xb + a])) *
+                               static_cast<double>(__half2float(h_w[wb + b]));
+                    }
+                }
+                const double got = static_cast<double>(h_y[static_cast<std::size_t>(row) * n + og * 8 + col]);
+                const double diff = std::fabs(got - ref);
+                max_abs = std::max(max_abs, diff);
+                max_rel = std::max(max_rel, diff / std::max(1.0, std::fabs(ref)));
+            }
+        }
+    }
+
+    KernelBenchmarkMetrics metrics{};
+    metrics.name = "so8t_octonion_tc_gemm (8x8 R(w) On-the-Fly TC + 1/8 Params + L2 Swizzle)";
+    metrics.elapsed_ms = avg_ms;
+    metrics.throughput_primary = tflops;
+    metrics.primary_unit = "TFLOPS";
+    metrics.max_abs_error = max_abs;
+    metrics.max_rel_error = max_rel;
+    metrics.passed = (max_abs < 5e-2) && (max_rel < 2e-2);
+    return metrics;
+}
+
 void write_json_report(
     const std::string& path,
     const DeviceProfile& profile,
@@ -1489,6 +1586,7 @@ int main(int argc, char** argv) {
         results.push_back(rtx3080::run_ptx_ldmatrix_xor_gemm_benchmark(verify_only, stream));
         results.push_back(rtx3080::run_so8_nvfp4_outlier_benchmark(verify_only, stream));
         results.push_back(rtx3080::run_so8t_triality_benchmark(verify_only, stream));
+        results.push_back(rtx3080::run_so8t_octonion_tc_gemm_benchmark(verify_only, stream));
 
         bool all_passed = true;
         for (const auto& r : results) {

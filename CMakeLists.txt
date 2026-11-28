@@ -80,6 +80,7 @@ add_library(rtx3080_kernels STATIC
     src/nvfp4_bridge_blackwell.cu
     src/nvfp4_so8_rotation.cu
     src/so8t_octonion_triality.cu
+    src/so8t_octonion_tc_gemm.cu
     src/tensorcore_compat_nvfp4.cu
     src/tensorcore_rate_probe.cu
 )

@@ -281,4 +281,19 @@ void launch_so8t_triality_projection(
     int out_groups,
     cudaStream_t stream = nullptr);
 
+// -----------------------------------------------------------------------------
+// 15. SO(8)T Octonion Tensor Core GEMM (On-the-Fly 8x8 R(w) Expansion + 2x Full-Rate TC):
+//     - Keeps 1/8th parameter count in Global Memory (512B/tile vs 4096B dense)
+//     - Expands 8x8 octonion right-multiplication matrices in Shared Memory
+//     - Executes at full Tensor Core throughput (tens of TFLOPS!) with 2D L2 swizzling
+// -----------------------------------------------------------------------------
+void launch_so8t_octonion_tc_gemm(
+    const __half* d_x,
+    const __half* d_w_oct,
+    float* d_y,
+    int m,
+    int in_groups,
+    int out_groups,
+    cudaStream_t stream = nullptr);
+
 }  // namespace rtx3080
