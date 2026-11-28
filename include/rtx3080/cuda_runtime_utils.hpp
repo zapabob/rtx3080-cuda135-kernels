@@ -316,6 +316,7 @@ private:
 
 struct DeviceProfile {
     int device_id{0};
+    std::string pci_bus_id;
     std::string name;
     int sm_major{0};
     int sm_minor{0};
@@ -340,9 +341,12 @@ inline DeviceProfile query_device_profile(int device_id = 0) {
 
     cudaDeviceProp prop{};
     RTX3080_CUDA_CHECK(cudaGetDeviceProperties(&prop, device_id));
+    char pci_bus_id[32]{};
+    RTX3080_CUDA_CHECK(cudaDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), device_id));
     RTX3080_CUDA_CHECK(cudaRuntimeGetVersion(&profile.runtime_version));
     RTX3080_CUDA_CHECK(cudaDriverGetVersion(&profile.driver_version));
 
+    profile.pci_bus_id = pci_bus_id;
     profile.name = prop.name;
     profile.sm_major = prop.major;
     profile.sm_minor = prop.minor;

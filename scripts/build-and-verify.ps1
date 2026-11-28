@@ -1,12 +1,15 @@
 <#
 .SYNOPSIS
-    Configures, builds (with 12 parallel jobs), verifies sm_86 PTX/SASS, and runs tests/benchmarks using CUDA 13.5.
+    Configures, builds, audits the generated PTX, and runs the benchmarks using CUDA 13.5.
 #>
 [CmdletBinding()]
 param(
     [string]$BuildDir = "build-cuda135",
     [switch]$StrictSm86Only,
-    [switch]$SkipRun
+    [switch]$SkipRun,
+    [string]$DevicePci,
+    [ValidateRange(1, 64)]
+    [int]$BuildJobs = 12
 )
 
 Set-StrictMode -Version Latest
@@ -31,20 +34,21 @@ try {
     & (Join-Path $PSScriptRoot "use-cuda135.ps1") | Out-Null
 
     $cudaCompiler = "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.5/bin/nvcc.exe"
-    $includeBlackwell = if ($StrictSm86Only) { "OFF" } else { "ON" }
+    $includeOtherArchitectures = if ($StrictSm86Only) { "OFF" } else { "ON" }
 
     New-Item -ItemType Directory -Force -Path (Join-Path $BuildDir "CMakeFiles\pkgRedirects") | Out-Null
 
     cmake -S . -B $BuildDir -G Ninja `
         -DCMAKE_BUILD_TYPE=Release `
-        -DCMAKE_CUDA_COMPILER="$cudaCompiler" `
-        -DRTX3080_INCLUDE_HOST_BLACKWELL=$includeBlackwell
+        "-DCMAKE_CUDA_COMPILER=$cudaCompiler" `
+        "-DRTX3080_INCLUDE_HOST_BLACKWELL=$includeOtherArchitectures" `
+        "-DRTX3080_INCLUDE_SERVER_T4=$includeOtherArchitectures"
     if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
 
-    cmake --build $BuildDir --parallel 12
+    cmake --build $BuildDir --parallel $BuildJobs
     if ($LASTEXITCODE -ne 0) { throw "CMake build failed ($LASTEXITCODE)" }
 
-    cmake --build $BuildDir --target inspect_sm86_ptx --parallel 12
+    cmake --build $BuildDir --target inspect_sm86_ptx --parallel $BuildJobs
     if ($LASTEXITCODE -ne 0) { throw "CMake sm_86 PTX generation failed ($LASTEXITCODE)" }
 
     Write-Output "[INFO] Auditing generated sm_86 & sm_120a PTX instructions..."
@@ -80,7 +84,10 @@ try {
     if (-not $SkipRun) {
         $exePath = Join-Path $BuildDir "rtx3080_kernel_suite.exe"
         $reportPath = Join-Path $BuildDir "benchmark_report.json"
-        & $exePath --report $reportPath
+        $runArgs = @("--report", $reportPath)
+        if ($DevicePci) { $runArgs += @("--device-pci", $DevicePci) }
+        & $exePath @runArgs
+        if ($LASTEXITCODE -ne 0) { throw "CUDA kernel verification failed ($LASTEXITCODE)" }
     }
 }
 finally {

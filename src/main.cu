@@ -6,10 +6,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <random>
 #include <sstream>
@@ -427,7 +429,10 @@ KernelBenchmarkMetrics run_w4a16_gemm_benchmark(bool verify_only, const CudaStre
     metrics.primary_unit = "TFLOPS";
     metrics.max_abs_error = max_abs;
     metrics.max_rel_error = max_rel;
-    metrics.passed = (max_abs < 1e-2) && (max_rel < 5e-3);
+    const auto finite = [](float v) { return std::isfinite(v); };
+    metrics.passed = std::all_of(h_c.begin(), h_c.end(), finite) &&
+                     std::all_of(h_ref.begin(), h_ref.end(), finite) &&
+                     (max_abs < 1e-2) && (max_rel < 5e-3);
     return metrics;
 }
 
@@ -1468,6 +1473,8 @@ void write_json_report(
     ofs << "{\n";
     ofs << "  \"device\": {\n";
     ofs << "    \"name\": \"" << profile.name << "\",\n";
+    ofs << "    \"cuda_ordinal\": " << profile.device_id << ",\n";
+    ofs << "    \"pci_bus_id\": \"" << profile.pci_bus_id << "\",\n";
     ofs << "    \"compute_capability\": \"" << profile.sm_major << "." << profile.sm_minor << "\",\n";
     ofs << "    \"is_rtx3080_sm86\": " << (profile.is_ampere_sm86() ? "true" : "false") << ",\n";
     ofs << "    \"sm_count\": " << profile.sm_count << ",\n";
@@ -1613,33 +1620,102 @@ KernelBenchmarkMetrics run_so8t_triality_triple_tc_gemm_benchmark(
     return metrics;
 }
 
+struct KernelCase {
+    std::string_view name;
+    std::function<KernelBenchmarkMetrics(const CudaStream&)> run;
+};
+
+std::vector<KernelCase> kernel_cases(bool verify, int swizzle, int promote) {
+    const auto standard = [verify](auto run) {
+        return [=](const CudaStream& stream) { return run(verify, stream); };
+    };
+    return {
+        {"gemm", standard(run_gemm_benchmark)},
+        {"memory", [=](const CudaStream& s) { return run_memory_bound_benchmark(verify, false, s); }},
+        {"memory-l2", [=](const CudaStream& s) { return run_memory_bound_benchmark(verify, true, s); }},
+        {"warp", standard(run_warp_compute_benchmark)},
+        {"w4a16", standard(run_w4a16_gemm_benchmark)},
+        {"attention", standard(run_flash_attention2_benchmark)},
+        {"nvfp4", standard(run_nvfp4_bridge_benchmark)},
+        {"nvfp4-gemm", standard(run_nvfp4_tensorcore_compat_benchmark)},
+        {"fp16acc", standard(run_fp16acc_promoted_gemm_benchmark)},
+        {"evo-swizzle", [=](const CudaStream& s) { return run_evo_swizzle_gemm_benchmark(verify, swizzle, promote, s); }},
+        {"evo-v2", [=](const CudaStream& s) { return run_evo_v2_gemm_benchmark(verify, -1, s); }},
+        {"ldmatrix", standard(run_ptx_ldmatrix_xor_gemm_benchmark)},
+        {"so8-nvfp4", standard(run_so8_nvfp4_outlier_benchmark)},
+        {"so8t-triality", standard(run_so8t_triality_benchmark)},
+        {"so8t-gemm", standard(run_so8t_octonion_tc_gemm_benchmark)},
+        {"so8t-triple", standard(run_so8t_triality_triple_tc_gemm_benchmark)},
+    };
+}
+
 }  // namespace
 }  // namespace rtx3080
 
 int main(int argc, char** argv) {
     bool verify_only = false;
     std::string report_path;
+    std::string device_pci_bus;
+    bool list_kernels = false;
+    std::string_view selected_kernel;
     int evo_swizzle = 8;
     int evo_promote = 4;
 
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view arg(argv[i]);
-        if (arg == "--verify-only") {
-            verify_only = true;
-        } else if (arg == "--report" && (i + 1) < argc) {
-            report_path = argv[++i];
-        } else if (arg == "--evo-swizzle" && (i + 1) < argc) {
-            evo_swizzle = std::stoi(argv[++i]);
-        } else if (arg == "--evo-promote" && (i + 1) < argc) {
-            evo_promote = std::stoi(argv[++i]);
-        }
-    }
-
     try {
-        const auto profile = rtx3080::query_device_profile(0);
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view arg(argv[i]);
+            const auto value = [&]() -> std::string_view {
+                if (i + 1 == argc || argv[i + 1][0] == '\0' || std::string_view(argv[i + 1]).starts_with("--")) {
+                    throw std::invalid_argument(std::string(arg) + " requires a value. See --help.");
+                }
+                return argv[++i];
+            };
+            if (arg == "--help" || arg == "-h") {
+                rtx3080::log_info("Usage", "rtx3080_kernel_suite [--device-pci ADDRESS] [--list-kernels] "
+                                  "[--kernel NAME] [--verify-only] [--report FILE] [--evo-swizzle N] [--evo-promote N]");
+                return 0;
+            } else if (arg == "--verify-only") {
+                verify_only = true;
+            } else if (arg == "--list-kernels") {
+                list_kernels = true;
+            } else if (arg == "--kernel") {
+                selected_kernel = value();
+            } else if (arg == "--report") {
+                report_path = value();
+            } else if (arg == "--device-pci") {
+                device_pci_bus = value();
+            } else if (arg == "--evo-swizzle" || arg == "--evo-promote") {
+                const auto input = value();
+                int& setting = arg == "--evo-swizzle" ? evo_swizzle : evo_promote;
+                const char* end = input.data() + input.size();
+                const auto parsed = std::from_chars(input.data(), end, setting);
+                if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                    throw std::invalid_argument(std::string(arg) + " requires an integer.");
+                }
+            } else {
+                throw std::invalid_argument("Unknown option " + std::string(arg) + ". See --help.");
+            }
+        }
+
+        const auto cases = rtx3080::kernel_cases(verify_only, evo_swizzle, evo_promote);
+        if (list_kernels) {
+            for (const auto& kernel : cases) rtx3080::log_info("Kernel", kernel.name);
+            return 0;
+        }
+        if (!selected_kernel.empty() && std::none_of(cases.begin(), cases.end(),
+                [&](const auto& kernel) { return kernel.name == selected_kernel; })) {
+            rtx3080::log_error("Kernel", "Unknown kernel. See --list-kernels for the supported names.");
+            return 1;
+        }
+        int device_id = 0;
+        if (!device_pci_bus.empty()) {
+            RTX3080_CUDA_CHECK(cudaDeviceGetByPCIBusId(&device_id, device_pci_bus.c_str()));
+        }
+        RTX3080_CUDA_CHECK(cudaSetDevice(device_id));
+        const auto profile = rtx3080::query_device_profile(device_id);
         {
             std::ostringstream oss;
-            oss << "GPU=" << profile.name
+            oss << "GPU=" << profile.name << " PCI=" << profile.pci_bus_id
                 << " sm_" << profile.sm_major << profile.sm_minor
                 << " SMs=" << profile.sm_count
                 << " L2=" << (profile.l2_cache_bytes / 1024) << "KB"
@@ -1666,7 +1742,7 @@ int main(int argc, char** argv) {
             rtx3080::log_info("Occupancy", oss.str());
         }
 
-        const auto tc_info = rtx3080::query_tensorcore_compat_info(0);
+        const auto tc_info = rtx3080::query_tensorcore_compat_info(device_id);
         {
             std::ostringstream oss;
             oss << "TensorCore=" << tc_info.tensorcore_gen
@@ -1676,8 +1752,8 @@ int main(int argc, char** argv) {
         }
 
         rtx3080::CudaStream stream;
-        const auto tc_rate = rtx3080::run_tensorcore_rate_probe(verify_only, stream.get());
-        {
+        if (selected_kernel.empty()) {
+            const auto tc_rate = rtx3080::run_tensorcore_rate_probe(verify_only, stream.get());
             std::ostringstream oss;
             oss << "FP16(acc16)=" << std::fixed << std::setprecision(2) << tc_rate.fp16_acc_fp16_tflops << " TFLOPS"
                 << " | FP16(acc32)=" << tc_rate.fp16_acc_fp32_tflops << " TFLOPS"
@@ -1689,22 +1765,12 @@ int main(int argc, char** argv) {
         }
 
         std::vector<rtx3080::KernelBenchmarkMetrics> results;
-        results.push_back(rtx3080::run_gemm_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_memory_bound_benchmark(verify_only, false, stream));
-        results.push_back(rtx3080::run_memory_bound_benchmark(verify_only, true, stream));
-        results.push_back(rtx3080::run_warp_compute_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_w4a16_gemm_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_flash_attention2_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_nvfp4_bridge_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_nvfp4_tensorcore_compat_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_fp16acc_promoted_gemm_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_evo_swizzle_gemm_benchmark(verify_only, evo_swizzle, evo_promote, stream));
-        results.push_back(rtx3080::run_evo_v2_gemm_benchmark(verify_only, -1, stream));
-        results.push_back(rtx3080::run_ptx_ldmatrix_xor_gemm_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_so8_nvfp4_outlier_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_so8t_triality_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_so8t_octonion_tc_gemm_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_so8t_triality_triple_tc_gemm_benchmark(verify_only, stream));
+        for (const auto& kernel : cases) {
+            if (selected_kernel.empty() || kernel.name == selected_kernel) {
+                rtx3080::log_info("Running", kernel.name);
+                results.push_back(kernel.run(stream));
+            }
+        }
 
         bool all_passed = true;
         for (const auto& r : results) {

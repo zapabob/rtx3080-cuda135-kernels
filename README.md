@@ -53,5 +53,21 @@ cmake --build build-v100 --parallel 12
 uv run --with matplotlib .\scripts\generate_twitter_card.py
 ```
 
+### RTX 5060 Ti と RTX 3080 を搭載した Windows PC
+
+PCI バスアドレスは `nvidia-smi --query-gpu=name,pci.bus_id --format=csv` で確認できます。この PC では RTX 3080 が `0000:04:00.0`、RTX 5060 Ti が `0000:01:00.0` です。CUDA の列挙順が変わっても、PCI アドレスを指定すれば同じカードで実行できます。結果の JSON には実際に使った PCI アドレスと CUDA 番号が入ります。
+
+```powershell
+.\scripts\build-and-verify.ps1 -StrictSm86Only -BuildJobs 2 -SkipRun
+.\build-cuda135\rtx3080_kernel_suite.exe --list-kernels
+.\build-cuda135\rtx3080_kernel_suite.exe --device-pci 0000:04:00.0 --kernel w4a16 --verify-only --report .\build-cuda135\w4a16.json
+```
+
+この例は RTX 3080 で 512 × 512 の W4A16 行列積を実行し、重みを FP16 に展開した cuBLAS の参照結果と全要素を比較します。`--kernel` は選んだ処理だけを実行します。`--list-kernels` は GPU の初期化なしで選択肢を表示します。
+
+両方のカードに対応した実行ファイルを作る場合は、別の `-BuildDir` を指定して `-StrictSm86Only` を外します。比較測定では同じ実行ファイルを使い、カードを PCI アドレスで選んで順番に実行してください。
+
+Inkling2 の CHiPS は RTX 5060 Ti に常駐させ、RTX 3080 は独立した NVFP4、W4A16、行列積などの処理を担当できます。CHiPS の SQv2 では、重みの配置、量子化形式、attention の実装が異なります。カーネルを移植する場合は、変換と元の出力との一致を個別に検証してください。
+
 ## License
 MIT License ([LICENSE](LICENSE))
