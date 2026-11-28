@@ -225,4 +225,19 @@ void launch_gemm_ampere_evo_v2(
     int variant_id = 0,
     cudaStream_t stream = nullptr);
 
+// -----------------------------------------------------------------------------
+// 12. Gen-3 SOTA Research Kernel (PTX ldmatrix.x4 + mma.sync.m16n8k16 + XOR Swizzle):
+//     - Zero-padding XOR bank-conflict-free 3-stage 48 KB shared memory pipeline
+//     - Direct PTX hardware ldmatrix.x4(.trans) & mma.sync.m16n8k16.f16 (2x full-rate)
+//     - 2D L2 CTA swizzle + K-chunk FP32 promotion + direct float2 coalesced epilogue
+// -----------------------------------------------------------------------------
+void launch_gemm_ampere_ptx_ldmatrix_xor(
+    const __half* d_a,
+    const __half* d_b,
+    float* d_c,
+    int m,
+    int n,
+    int k,
+    cudaStream_t stream = nullptr);
+
 }  // namespace rtx3080
