@@ -70,6 +70,7 @@ endif()
 add_library(rtx3080_kernels STATIC
     src/gemm_ampere_wmma_async.cu
     src/gemm_ampere_fp16acc_promoted.cu
+    src/gemm_ampere_evo_swizzle.cu
     src/memory_bound_ampere.cu
     src/warp_compute_cuda135.cu
     src/w4a16_gemm_ampere.cu

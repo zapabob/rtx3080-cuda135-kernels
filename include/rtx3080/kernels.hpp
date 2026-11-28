@@ -193,4 +193,21 @@ void launch_gemm_ampere_fp16acc_promoted(
     int k,
     cudaStream_t stream = nullptr);
 
+// -----------------------------------------------------------------------------
+// 10. Evolutionary-Tuned 128x128x32 L2-Swizzled 2x Full-Rate GEMM:
+//     - 64 FLOP/Byte arithmetic intensity (2x vs 64x64x32) via 4x2 warp outer-product
+//     - 2D L2-cache-friendly CTA swizzling (swizzle_m in {4, 8, 16})
+//     - Full-rate FP16-acc inner loop + K-chunk FP32 promotion (promote_interval_tiles in {4, 8})
+// -----------------------------------------------------------------------------
+void launch_gemm_ampere_evo_swizzle(
+    const __half* d_a,
+    const __half* d_b,
+    float* d_c,
+    int m,
+    int n,
+    int k,
+    int swizzle_m = 8,
+    int promote_interval_tiles = 4,
+    cudaStream_t stream = nullptr);
+
 }  // namespace rtx3080
