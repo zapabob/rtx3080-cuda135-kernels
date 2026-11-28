@@ -296,4 +296,21 @@ void launch_so8t_octonion_tc_gemm(
     int out_groups,
     cudaStream_t stream = nullptr);
 
+// -----------------------------------------------------------------------------
+// 16. Spin(8) Triality Triple-Inference Fused Tensor Core GEMM (1/24 Params!):
+//     - Simultaneously computes Y_v (X*W), Y_sp (X*conj(W)), Y_sm (W*X) in ONE pass
+//     - 1 single weight read (1/24th of 3 dense matrices!) + 3x register reuse of X
+//     - Exact 32 KiB zero-padding XOR 2-stage pipeline + direct PTX ldmatrix+mma
+// -----------------------------------------------------------------------------
+void launch_so8t_triality_triple_tc_gemm(
+    const __half* d_x,
+    const __half* d_w_oct,
+    float* d_y_v,
+    float* d_y_sp,
+    float* d_y_sm,
+    int m,
+    int in_groups,
+    int out_groups,
+    cudaStream_t stream = nullptr);
+
 }  // namespace rtx3080

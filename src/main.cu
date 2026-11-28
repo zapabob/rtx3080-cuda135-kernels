@@ -1496,6 +1496,123 @@ void write_json_report(
     ofs << "}\n";
 }
 
+KernelBenchmarkMetrics run_so8t_triality_triple_tc_gemm_benchmark(
+    bool verify_only,
+    const CudaStream& stream) {
+    const int m = verify_only ? 512 : 2048;
+    const int in_groups = verify_only ? 64 : 256;   // K = 512 or 2048
+    const int out_groups = verify_only ? 64 : 256;  // N = 512 or 2048
+    const int k = in_groups * 8;
+    const int n = out_groups * 8;
+    const int warmup_iters = verify_only ? 1 : 5;
+    const int bench_iters = verify_only ? 1 : 30;
+
+    std::mt19937 rng(777U);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+    std::vector<__half> h_x(static_cast<std::size_t>(m) * k);
+    std::vector<__half> h_w(static_cast<std::size_t>(out_groups) * in_groups * 8);
+    for (auto& v : h_x) v = __float2half(dist(rng));
+    for (auto& v : h_w) v = __float2half(dist(rng));
+
+    DeviceBuffer<__half> d_x(h_x.size());
+    DeviceBuffer<__half> d_w(h_w.size());
+    DeviceBuffer<float> d_yv(static_cast<std::size_t>(m) * n);
+    DeviceBuffer<float> d_ysp(static_cast<std::size_t>(m) * n);
+    DeviceBuffer<float> d_ysm(static_cast<std::size_t>(m) * n);
+    d_x.copy_from_host(h_x.data(), h_x.size(), stream.get());
+    d_w.copy_from_host(h_w.data(), h_w.size(), stream.get());
+
+    for (int i = 0; i < warmup_iters; ++i) {
+        launch_so8t_triality_triple_tc_gemm(
+            d_x.data(), d_w.data(), d_yv.data(), d_ysp.data(), d_ysm.data(),
+            m, in_groups, out_groups, stream.get());
+    }
+    stream.synchronize();
+
+    CudaEvent start_ev;
+    CudaEvent stop_ev;
+    start_ev.record(stream.get());
+    for (int i = 0; i < bench_iters; ++i) {
+        launch_so8t_triality_triple_tc_gemm(
+            d_x.data(), d_w.data(), d_yv.data(), d_ysp.data(), d_ysm.data(),
+            m, in_groups, out_groups, stream.get());
+    }
+    stop_ev.record(stream.get());
+    stop_ev.synchronize();
+
+    const double avg_ms = static_cast<double>(CudaEvent::elapsed_ms(start_ev, stop_ev)) / bench_iters;
+    // 3 simultaneous M x N x K GEMMs (V_8, S_8+, S_8-)
+    const double flops = 3.0 * 2.0 * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k);
+    const double tflops = (flops / (avg_ms * 1e-3)) / 1e12;
+
+    std::vector<float> h_yv(d_yv.size()), h_ysp(d_ysp.size()), h_ysm(d_ysm.size());
+    d_yv.copy_to_host(h_yv.data(), h_yv.size(), stream.get());
+    d_ysp.copy_to_host(h_ysp.data(), h_ysp.size(), stream.get());
+    d_ysm.copy_to_host(h_ysm.data(), h_ysm.size(), stream.get());
+    stream.synchronize();
+
+    // Exact FP64 CPU verification of ALL THREE Cartan Triality outputs (V_8, S_8+, S_8-)
+    static constexpr int kSign[8][8] = {
+        { 1, -1, -1, -1, -1, -1, -1, -1},
+        { 1,  1, -1,  1, -1,  1,  1, -1},
+        { 1,  1,  1, -1, -1, -1,  1,  1},
+        { 1, -1,  1,  1, -1,  1, -1,  1},
+        { 1,  1,  1,  1,  1, -1, -1, -1},
+        { 1, -1,  1, -1,  1,  1,  1, -1},
+        { 1, -1, -1,  1,  1, -1,  1,  1},
+        { 1,  1, -1, -1,  1,  1, -1,  1},
+    };
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    const int row_step = std::max(1, m / 8);
+    const int og_step = std::max(1, out_groups / 8);
+    for (int r = 0; r < m; r += row_step) {
+        for (int og = 0; og < out_groups; og += og_step) {
+            double ref_v[8] = {}, ref_sp[8] = {}, ref_sm[8] = {};
+            for (int ig = 0; ig < in_groups; ++ig) {
+                double xv[8], wv[8], wc[8];
+                for (int e = 0; e < 8; ++e) {
+                    xv[e] = static_cast<double>(__half2float(h_x[static_cast<std::size_t>(r) * k + ig * 8 + e]));
+                    wv[e] = static_cast<double>(__half2float(h_w[(static_cast<std::size_t>(og) * in_groups + ig) * 8 + e]));
+                    wc[e] = (e == 0) ? wv[e] : -wv[e];
+                }
+                for (int c = 0; c < 8; ++c) {
+                    for (int b = 0; b < 8; ++b) {
+                        const double s = static_cast<double>(kSign[c][b]);
+                        ref_v[c]  += s * xv[c ^ b] * wv[b];  // x * w
+                        ref_sp[c] += s * xv[c ^ b] * wc[b];  // x * conj(w)
+                        ref_sm[c] += s * wv[c ^ b] * xv[b];  // w * x
+                    }
+                }
+            }
+            for (int c = 0; c < 8; ++c) {
+                const std::size_t idx = static_cast<std::size_t>(r) * n + og * 8 + c;
+                const double diffs[3] = {
+                    std::fabs(static_cast<double>(h_yv[idx]) - ref_v[c]),
+                    std::fabs(static_cast<double>(h_ysp[idx]) - ref_sp[c]),
+                    std::fabs(static_cast<double>(h_ysm[idx]) - ref_sm[c]),
+                };
+                const double refs[3] = {ref_v[c], ref_sp[c], ref_sm[c]};
+                for (int t = 0; t < 3; ++t) {
+                    max_abs = std::max(max_abs, diffs[t]);
+                    max_rel = std::max(max_rel, diffs[t] / std::max(1.0, std::fabs(refs[t])));
+                }
+            }
+        }
+    }
+
+    KernelBenchmarkMetrics metrics{};
+    metrics.name = "so8t_triality_triple_tc_gemm (Spin(8) Triple-Inference V8/S8+/S8-, 1/24 Params)";
+    metrics.elapsed_ms = avg_ms;
+    metrics.throughput_primary = tflops;
+    metrics.primary_unit = "TFLOPS";
+    metrics.max_abs_error = max_abs;
+    metrics.max_rel_error = max_rel;
+    metrics.passed = (max_abs < 2e-2) && (max_rel < 2e-2);
+    return metrics;
+}
+
 }  // namespace
 }  // namespace rtx3080
 
@@ -1587,6 +1704,7 @@ int main(int argc, char** argv) {
         results.push_back(rtx3080::run_so8_nvfp4_outlier_benchmark(verify_only, stream));
         results.push_back(rtx3080::run_so8t_triality_benchmark(verify_only, stream));
         results.push_back(rtx3080::run_so8t_octonion_tc_gemm_benchmark(verify_only, stream));
+        results.push_back(rtx3080::run_so8t_triality_triple_tc_gemm_benchmark(verify_only, stream));
 
         bool all_passed = true;
         for (const auto& r : results) {
