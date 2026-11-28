@@ -1228,6 +1228,136 @@ KernelBenchmarkMetrics run_so8_nvfp4_outlier_benchmark(bool verify_only, const C
     return metrics;
 }
 
+KernelBenchmarkMetrics run_so8t_triality_benchmark(bool verify_only, const CudaStream& stream) {
+    // D_in = 1024 (128 octonions), D_out = 1024 (128 octonions), batch = 128 tokens
+    const int batch = verify_only ? 16 : 128;
+    const int in_groups = 128;
+    const int out_groups = 128;
+    const int warmup_iters = verify_only ? 1 : 5;
+    const int bench_iters = verify_only ? 1 : 30;
+
+    const std::size_t x_elems = static_cast<std::size_t>(batch) * in_groups * 8;
+    const std::size_t w_elems = static_cast<std::size_t>(out_groups) * in_groups * 8;
+    const std::size_t o_elems = static_cast<std::size_t>(batch) * out_groups * 8;
+
+    std::mt19937 rng(8888U);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+    std::vector<float> h_x(x_elems);
+    std::vector<float> h_wq(w_elems);
+    std::vector<float> h_wk(w_elems);
+    std::vector<float> h_wv(w_elems);
+    for (auto& v : h_x) v = dist(rng);
+    for (auto& v : h_wq) v = dist(rng);
+    for (auto& v : h_wk) v = dist(rng);
+    for (auto& v : h_wv) v = dist(rng);
+
+    DeviceBuffer<float> d_x(x_elems);
+    DeviceBuffer<float> d_wq(w_elems);
+    DeviceBuffer<float> d_wk(w_elems);
+    DeviceBuffer<float> d_wv(w_elems);
+    DeviceBuffer<float> d_oq(o_elems);
+    DeviceBuffer<float> d_ok(o_elems);
+    DeviceBuffer<float> d_ov(o_elems);
+
+    d_x.copy_from_host(h_x.data(), x_elems, stream.get());
+    d_wq.copy_from_host(h_wq.data(), w_elems, stream.get());
+    d_wk.copy_from_host(h_wk.data(), w_elems, stream.get());
+    d_wv.copy_from_host(h_wv.data(), w_elems, stream.get());
+
+    for (int i = 0; i < warmup_iters; ++i) {
+        launch_so8t_triality_projection(
+            d_x.data(), d_wq.data(), d_wk.data(), d_wv.data(),
+            d_oq.data(), d_ok.data(), d_ov.data(),
+            batch, in_groups, out_groups, stream.get());
+    }
+    stream.synchronize();
+
+    CudaEvent start_ev;
+    CudaEvent stop_ev;
+    start_ev.record(stream.get());
+    for (int i = 0; i < bench_iters; ++i) {
+        launch_so8t_triality_projection(
+            d_x.data(), d_wq.data(), d_wk.data(), d_wv.data(),
+            d_oq.data(), d_ok.data(), d_ov.data(),
+            batch, in_groups, out_groups, stream.get());
+    }
+    stop_ev.record(stream.get());
+    stop_ev.synchronize();
+
+    const double avg_ms = static_cast<double>(CudaEvent::elapsed_ms(start_ev, stop_ev)) / bench_iters;
+    // Exact FLOPs: 3 triality branches * batch * out_groups * in_groups * (2 * 64 FLOPs per octonion mul)
+    const double flops = 3.0 * static_cast<double>(batch) * out_groups * in_groups * 128.0;
+    const double tflops = (flops / (avg_ms * 1e-3)) / 1e12;
+
+    std::vector<float> h_oq(o_elems);
+    std::vector<float> h_ok(o_elems);
+    std::vector<float> h_ov(o_elems);
+    d_oq.copy_to_host(h_oq.data(), o_elems, stream.get());
+    d_ok.copy_to_host(h_ok.data(), o_elems, stream.get());
+    d_ov.copy_to_host(h_ov.data(), o_elems, stream.get());
+    stream.synchronize();
+
+    // CPU FP64 exact Octonion Triality reference verification on first 2 batch items
+    static constexpr int kHostOctA[8][8] = {
+        {0, 1, 2, 3, 4, 5, 6, 7}, {1, 0, 3, 2, 5, 4, 7, 6},
+        {2, 3, 0, 1, 6, 7, 4, 5}, {3, 2, 1, 0, 7, 6, 5, 4},
+        {4, 5, 6, 7, 0, 1, 2, 3}, {5, 4, 7, 6, 1, 0, 3, 2},
+        {6, 7, 4, 5, 2, 3, 0, 1}, {7, 6, 5, 4, 3, 2, 1, 0},
+    };
+    static constexpr double kHostOctS[8][8] = {
+        { 1, -1, -1, -1, -1, -1, -1, -1}, { 1,  1, -1,  1, -1,  1,  1, -1},
+        { 1,  1,  1, -1, -1, -1,  1,  1}, { 1, -1,  1,  1, -1,  1, -1,  1},
+        { 1,  1,  1,  1,  1, -1, -1, -1}, { 1, -1,  1, -1,  1,  1,  1, -1},
+        { 1, -1, -1,  1,  1, -1,  1,  1}, { 1,  1, -1, -1,  1,  1, -1,  1},
+    };
+
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    const int check_b = std::min(batch, 2);
+    for (int bi = 0; bi < check_b; ++bi) {
+        for (int oi = 0; oi < out_groups; ++oi) {
+            for (int k = 0; k < 8; ++k) {
+                double ref_q = 0.0, ref_k = 0.0, ref_v = 0.0;
+                for (int gi = 0; gi < in_groups; ++gi) {
+                    const std::size_t xb = (static_cast<std::size_t>(bi) * in_groups + gi) * 8;
+                    const std::size_t wb = (static_cast<std::size_t>(oi) * in_groups + gi) * 8;
+                    for (int b = 0; b < 8; ++b) {
+                        const int a = kHostOctA[k][b];
+                        const double s = kHostOctS[k][b];
+                        const double xa = static_cast<double>(h_x[xb + a]);
+                        const double xa_c = (a == 0) ? xa : -xa;
+                        ref_q += s * xa * static_cast<double>(h_wq[wb + b]);
+                        ref_k += s * static_cast<double>(h_wk[wb + a]) * static_cast<double>(h_x[xb + b]);
+                        ref_v += s * xa_c * static_cast<double>(h_wv[wb + b]);
+                    }
+                }
+                const std::size_t out_idx = (static_cast<std::size_t>(bi) * out_groups + oi) * 8 + k;
+                const double dq = std::fabs(static_cast<double>(h_oq[out_idx]) - ref_q);
+                const double dk = std::fabs(static_cast<double>(h_ok[out_idx]) - ref_k);
+                const double dv = std::fabs(static_cast<double>(h_ov[out_idx]) - ref_v);
+                max_abs = std::max({max_abs, dq, dk, dv});
+                max_rel = std::max({
+                    max_rel,
+                    dq / std::max(1.0, std::fabs(ref_q)),
+                    dk / std::max(1.0, std::fabs(ref_k)),
+                    dv / std::max(1.0, std::fabs(ref_v)),
+                });
+            }
+        }
+    }
+
+    KernelBenchmarkMetrics metrics{};
+    metrics.name = "so8t_octonion_triality (Sub-Warp 8 Register-Resident Fused Q/K/V, 1/8 Params)";
+    metrics.elapsed_ms = avg_ms;
+    metrics.throughput_primary = tflops;
+    metrics.primary_unit = "TFLOPS";
+    metrics.max_abs_error = max_abs;
+    metrics.max_rel_error = max_rel;
+    metrics.passed = (max_abs < 1e-4) && (max_rel < 1e-4);
+    return metrics;
+}
+
 void write_json_report(
     const std::string& path,
     const DeviceProfile& profile,
@@ -1358,6 +1488,7 @@ int main(int argc, char** argv) {
         results.push_back(rtx3080::run_evo_v2_gemm_benchmark(verify_only, -1, stream));
         results.push_back(rtx3080::run_ptx_ldmatrix_xor_gemm_benchmark(verify_only, stream));
         results.push_back(rtx3080::run_so8_nvfp4_outlier_benchmark(verify_only, stream));
+        results.push_back(rtx3080::run_so8t_triality_benchmark(verify_only, stream));
 
         bool all_passed = true;
         for (const auto& r : results) {

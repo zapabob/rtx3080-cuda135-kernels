@@ -262,4 +262,23 @@ void launch_dequantize_nvfp4_so8_fp16(
     float global_scale,
     cudaStream_t stream = nullptr);
 
+// -----------------------------------------------------------------------------
+// 14. SO(8)T Dedicated CUDA 13.5 Kernel: Sub-Warp Width-8 Octonion (O) Triality Projection
+//     - Computes Q (x*w_q), K (w_k*x), V (conj(x)*w_v) in a single fused pass
+//     - 1/8th parameter count vs dense [D_out, D_in] layers (8 params per 8x8 block)
+//     - Zero shared memory: 100% register-resident via __shfl_sync(..., 8)
+// -----------------------------------------------------------------------------
+void launch_so8t_triality_projection(
+    const float* d_x,
+    const float* d_w_q,
+    const float* d_w_k,
+    const float* d_w_v,
+    float* d_out_q,
+    float* d_out_k,
+    float* d_out_v,
+    int batch,
+    int in_groups,
+    int out_groups,
+    cudaStream_t stream = nullptr);
+
 }  // namespace rtx3080
