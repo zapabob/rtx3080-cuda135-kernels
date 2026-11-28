@@ -906,6 +906,124 @@ KernelBenchmarkMetrics run_evo_swizzle_gemm_benchmark(
     return metrics;
 }
 
+KernelBenchmarkMetrics run_evo_v2_gemm_benchmark(
+    bool verify_only,
+    int variant_id,
+    const CudaStream& stream) {
+    const int m = verify_only ? 512 : 2048;
+    const int n = verify_only ? 512 : 2048;
+    const int k = verify_only ? 512 : 2048;
+    const int warmup_iters = verify_only ? 1 : 5;
+    const int bench_iters = verify_only ? 1 : 30;
+
+    std::mt19937 rng(42U);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    std::vector<__half> h_a(static_cast<std::size_t>(m) * k);
+    std::vector<__half> h_b(static_cast<std::size_t>(k) * n);
+    for (auto& v : h_a) v = __float2half(dist(rng));
+    for (auto& v : h_b) v = __float2half(dist(rng));
+
+    DeviceBuffer<__half> d_a(h_a.size());
+    DeviceBuffer<__half> d_b(h_b.size());
+    DeviceBuffer<float> d_c(static_cast<std::size_t>(m) * n);
+    DeviceBuffer<float> d_c_ref(static_cast<std::size_t>(m) * n);
+
+    d_a.copy_from_host(h_a.data(), h_a.size(), stream.get());
+    d_b.copy_from_host(h_b.data(), h_b.size(), stream.get());
+
+    CublasHandle cublas;
+    cublas.set_stream(stream.get());
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    RTX3080_CUBLAS_CHECK(cublasGemmEx(
+        cublas.get(),
+        CUBLAS_OP_N,
+        CUBLAS_OP_N,
+        n,
+        m,
+        k,
+        &alpha,
+        d_b.data(),
+        CUDA_R_16F,
+        n,
+        d_a.data(),
+        CUDA_R_16F,
+        k,
+        &beta,
+        d_c_ref.data(),
+        CUDA_R_32F,
+        n,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+    // Auto-select best variant when variant_id < 0, otherwise run specific evolutionary genome
+    int best_var = (variant_id >= 0) ? variant_id : 0;
+    double best_ms = 1e9;
+    const int var_begin = (variant_id >= 0) ? variant_id : 0;
+    const int var_end = (variant_id >= 0) ? (variant_id + 1) : 5;
+
+    for (int v = var_begin; v < var_end; ++v) {
+        for (int i = 0; i < warmup_iters; ++i) {
+            launch_gemm_ampere_evo_v2(d_a.data(), d_b.data(), d_c.data(), m, n, k, v, stream.get());
+        }
+        stream.synchronize();
+
+        CudaEvent s_ev;
+        CudaEvent e_ev;
+        s_ev.record(stream.get());
+        for (int i = 0; i < bench_iters; ++i) {
+            launch_gemm_ampere_evo_v2(d_a.data(), d_b.data(), d_c.data(), m, n, k, v, stream.get());
+        }
+        e_ev.record(stream.get());
+        e_ev.synchronize();
+
+        const double ms = static_cast<double>(CudaEvent::elapsed_ms(s_ev, e_ev)) / bench_iters;
+        const double flops = 2.0 * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k);
+        const double tf = (flops / (ms * 1e-3)) / 1e12;
+        {
+            std::ostringstream oss;
+            oss << "EvoV2 variant=" << v << " | time=" << std::fixed << std::setprecision(4) << ms
+                << " ms | perf=" << std::setprecision(2) << tf << " TFLOPS";
+            log_info("EvoV2", oss.str());
+        }
+        if (ms < best_ms) {
+            best_ms = ms;
+            best_var = v;
+        }
+    }
+
+    // Re-run best variant once for accuracy verification
+    launch_gemm_ampere_evo_v2(d_a.data(), d_b.data(), d_c.data(), m, n, k, best_var, stream.get());
+    std::vector<float> h_c(d_c.size());
+    std::vector<float> h_ref(d_c_ref.size());
+    d_c.copy_to_host(h_c.data(), h_c.size(), stream.get());
+    d_c_ref.copy_to_host(h_ref.data(), h_ref.size(), stream.get());
+    stream.synchronize();
+
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    for (std::size_t i = 0; i < h_c.size(); ++i) {
+        const double diff = std::fabs(static_cast<double>(h_c[i]) - static_cast<double>(h_ref[i]));
+        const double denom = std::max(1.0, std::fabs(static_cast<double>(h_ref[i])));
+        max_abs = std::max(max_abs, diff);
+        max_rel = std::max(max_rel, diff / denom);
+    }
+
+    const double flops = 2.0 * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k);
+    const double best_tflops = (flops / (best_ms * 1e-3)) / 1e12;
+
+    KernelBenchmarkMetrics metrics{};
+    metrics.name = "gemm_ampere_evo_v2 (Gen-2 Register-Lean + Reg-DoubleBuf + 3-Stage Auto-Best)";
+    metrics.elapsed_ms = best_ms;
+    metrics.throughput_primary = best_tflops;
+    metrics.primary_unit = "TFLOPS";
+    metrics.max_abs_error = max_abs;
+    metrics.max_rel_error = max_rel;
+    metrics.passed = (max_abs < 0.15) && (max_rel < 5e-2);
+    return metrics;
+}
+
 void write_json_report(
     const std::string& path,
     const DeviceProfile& profile,
@@ -1033,6 +1151,7 @@ int main(int argc, char** argv) {
         results.push_back(rtx3080::run_nvfp4_tensorcore_compat_benchmark(verify_only, stream));
         results.push_back(rtx3080::run_fp16acc_promoted_gemm_benchmark(verify_only, stream));
         results.push_back(rtx3080::run_evo_swizzle_gemm_benchmark(verify_only, evo_swizzle, evo_promote, stream));
+        results.push_back(rtx3080::run_evo_v2_gemm_benchmark(verify_only, -1, stream));
 
         bool all_passed = true;
         for (const auto& r : results) {

@@ -210,4 +210,19 @@ void launch_gemm_ampere_evo_swizzle(
     int promote_interval_tiles = 4,
     cudaStream_t stream = nullptr);
 
+// -----------------------------------------------------------------------------
+// 11. Gen-2 Evolutionary GEMM (Register-Lean Full-Rate FP16-Acc + Reg Double-Buf):
+//     variant_id: 0=(128x128,2s,sw8), 1=(128x128,2s,sw4),
+//                 2=(128x64,3s,sw8),  3=(128x64,3s,sw4), 4=(128x64,2s,sw8)
+// -----------------------------------------------------------------------------
+void launch_gemm_ampere_evo_v2(
+    const __half* d_a,
+    const __half* d_b,
+    float* d_c,
+    int m,
+    int n,
+    int k,
+    int variant_id = 0,
+    cudaStream_t stream = nullptr);
+
 }  // namespace rtx3080
