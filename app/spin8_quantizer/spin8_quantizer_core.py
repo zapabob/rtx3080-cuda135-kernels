@@ -320,6 +320,147 @@ def quantize_safetensors_to_spin8_gguf(
     return summary
 
 
+def quantize_sharded_safetensors_to_spin8_gguf(
+    shard_paths: List[Path],
+    output_path: Path,
+    mode: str = "nvfp4",
+    triality_enabled: bool = True,
+    max_workers: int = 12,
+    delete_shard_after: bool = False,
+) -> QuantizationSummary:
+    """Stream multiple sharded `.safetensors` files (e.g., 27B models) into ONE Spin(8) GGUF v3 file.
+
+    Processes one shard at a time and optionally deletes each source shard immediately after
+    quantization so 50GB+ models fit comfortably inside Google Colab disk limits.
+    """
+    t0 = time.perf_counter()
+    if mode not in ("f16", "nvfp4"):
+        raise ValueError("mode must be 'f16' or 'nvfp4'")
+
+    all_reports: List[TensorQuantReport] = []
+    tensor_meta: List[Tuple[str, Tuple[int, ...], int, int]] = []  # (name, shape, ggml_type, offset)
+    payload_tmp = output_path.with_suffix(".payload.tmp")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    alignment = 32
+    payload_offset = 0
+
+    with payload_tmp.open("wb") as pf:
+        for shard_idx, shard_path in enumerate(shard_paths, start=1):
+            LOGGER.info("Streaming shard %d/%d: %s", shard_idx, len(shard_paths), shard_path.name)
+            with shard_path.open("rb") as f:
+                hdr_len = struct.unpack("<Q", f.read(8))[0]
+                header_json = json.loads(f.read(hdr_len).decode("utf-8"))
+                data_base = 8 + hdr_len
+
+            entries = [(n, m) for n, m in header_json.items() if n != "__metadata__"]
+
+            def _proc_shard_tensor(item: Tuple[str, Dict[str, Any]]):
+                name, meta = item
+                dtype_str = str(meta["dtype"])
+                shape = [int(d) for d in meta["shape"]]
+                off0, off1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+                orig_bytes = off1 - off0
+                with shard_path.open("rb") as tf:
+                    tf.seek(data_base + off0)
+                    raw = tf.read(orig_bytes)
+                arr_f32 = _decode_safetensors_array(raw, dtype_str, tuple(shape))
+                is_oct = (
+                    len(shape) == 2
+                    and shape[0] >= 8 and shape[1] >= 8
+                    and (shape[0] % 8 == 0) and (shape[1] % 8 == 0)
+                    and ((shape[0] // 8) * (shape[1] // 8) % 2 == 0)
+                )
+                if is_oct:
+                    w_oct, energy = project_dense_to_octonion(arr_f32)
+                    if mode == "nvfp4":
+                        blk, sqnr = quantize_oct_nvfp4_blocks(w_oct)
+                        out_raw = blk.tobytes(order="C")
+                        return name, out_raw, (blk.shape[0], 10), GGML_TYPE_SO8T_OCT_NVFP4, TensorQuantReport(
+                            name, shape, dtype_str, "SO8T_OCT_NVFP4", orig_bytes, len(out_raw), sqnr, energy
+                        )
+                    w_f16 = w_oct.astype(np.float16)
+                    out_raw = w_f16.tobytes(order="C")
+                    return name, out_raw, w_f16.shape, GGML_TYPE_SO8T_OCT_F16, TensorQuantReport(
+                        name, shape, dtype_str, "SO8T_OCT_F16", orig_bytes, len(out_raw), None, energy
+                    )
+                arr_f16 = arr_f32.astype(np.float16)
+                out_raw = arr_f16.tobytes(order="C")
+                return name, out_raw, arr_f16.shape, GGML_TYPE_F16, TensorQuantReport(
+                    name, shape, dtype_str, "F16 (preserved)", orig_bytes, len(out_raw), None, None
+                )
+
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                for name, out_raw, out_shape, ggml_type, rep in tqdm(
+                    pool.map(_proc_shard_tensor, entries),
+                    total=len(entries),
+                    desc=f"Shard {shard_idx}/{len(shard_paths)}",
+                    unit="tensor",
+                ):
+                    tensor_meta.append((name, out_shape, ggml_type, payload_offset))
+                    pf.write(out_raw)
+                    payload_offset += len(out_raw)
+                    pad = (alignment - (payload_offset % alignment)) % alignment
+                    if pad:
+                        pf.write(b"\x00" * pad)
+                        payload_offset += pad
+                    all_reports.append(rep)
+
+            if delete_shard_after and shard_path.is_file():
+                shard_path.unlink(missing_ok=True)
+
+    # Assemble final GGUF v3 header + streamed payload
+    kv_items = [
+        ("general.architecture", GGUF_TYPE_STRING, _pack_gguf_str("so8t-spin8")),
+        ("so8t.algebra", GGUF_TYPE_STRING, _pack_gguf_str("cayley-dickson-octonion")),
+        ("so8t.quant_mode", GGUF_TYPE_STRING, _pack_gguf_str(mode)),
+        ("so8t.triality_enabled", GGUF_TYPE_BOOL, struct.pack("<?", triality_enabled)),
+        ("so8t.compression_ratio", GGUF_TYPE_UINT32, struct.pack("<I", 24 if triality_enabled else 8)),
+    ]
+    header = bytearray(GGUF_MAGIC)
+    header += struct.pack("<IQQ", GGUF_VERSION, len(tensor_meta), len(kv_items))
+    for k, vtype, vbytes in kv_items:
+        header += _pack_gguf_str(k) + struct.pack("<I", vtype) + vbytes
+    for name, out_shape, ggml_type, offset in tensor_meta:
+        header += _pack_gguf_str(name)
+        header += struct.pack("<I", len(out_shape))
+        for dim in out_shape:
+            header += struct.pack("<Q", int(dim))
+        header += struct.pack("<IQ", ggml_type, offset)
+    pad_hdr = (alignment - (len(header) % alignment)) % alignment
+    header += b"\x00" * pad_hdr
+
+    with output_path.open("wb") as out_f, payload_tmp.open("rb") as pf:
+        out_f.write(header)
+        while True:
+            chunk = pf.read(16 * 1024 * 1024)
+            if not chunk:
+                break
+            out_f.write(chunk)
+    payload_tmp.unlink(missing_ok=True)
+
+    total_orig = sum(r.original_bytes for r in all_reports)
+    total_quant = sum(r.quantized_bytes for r in all_reports)
+    sqnrs = [r.sqnr_db for r in all_reports if r.sqnr_db is not None]
+    oct_count = sum(1 for r in all_reports if r.output_type.startswith("SO8T_"))
+    ratio = total_orig / max(total_quant, 1)
+    elapsed = time.perf_counter() - t0
+    return QuantizationSummary(
+        input_path=f"{len(shard_paths)} shards",
+        output_path=str(output_path),
+        mode=mode,
+        triality_enabled=triality_enabled,
+        elapsed_sec=elapsed,
+        total_original_bytes=total_orig,
+        total_quantized_bytes=total_quant,
+        compression_ratio=ratio,
+        triality_effective_ratio=ratio * (3.0 if triality_enabled else 1.0),
+        avg_nvfp4_sqnr_db=(sum(sqnrs) / len(sqnrs)) if sqnrs else None,
+        tensor_count=len(all_reports),
+        octonion_tensor_count=oct_count,
+        tensors=all_reports,
+    )
+
+
 def create_demo_safetensors(path: Path) -> Path:
     """Generate a realistic multi-tensor demo `.safetensors` (F16 + BF16 + F32 norm) for instant testing."""
     rng = np.random.default_rng(2026)
