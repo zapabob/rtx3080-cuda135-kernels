@@ -1,0 +1,53 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from itertools import product
+from pathlib import Path
+from unittest.mock import patch
+
+import evo_cuda_search as tuner
+
+
+class DeviceSearchTests(unittest.TestCase):
+    def test_exhaustive_search_targets_one_kernel_and_device(self):
+        commands = []
+
+        def record_trial(cmd, **kwargs):
+            commands.append(cmd)
+            swizzle = int(cmd[cmd.index("--evo-swizzle") + 1])
+            promote = int(cmd[cmd.index("--evo-promote") + 1])
+            bench = {
+                "name": "gemm_ampere_evo_swizzle",
+                "throughput": swizzle + promote,
+                "elapsed_ms": 1.0,
+                "max_abs_error": 0.001,
+                "passed": (swizzle, promote) != (16, 8),
+            }
+            Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps({"benchmarks": [bench]}))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tuner.subprocess, "run", record_trial):
+            summary = tuner.run_evolution(
+                Path("suite"), Path(tmp), 3, 6, device_pci="0000:04:00.0", exhaustive=True,
+            )
+        self.assertEqual(len(commands), 6)
+        expected = set(product((4, 8, 16), (4, 8)))
+        for cmd in commands:
+            self.assertEqual(cmd[cmd.index("--kernel") + 1], "evo-swizzle")
+            self.assertEqual(cmd[cmd.index("--device-pci") + 1], "0000:04:00.0")
+            swizzle = int(cmd[cmd.index("--evo-swizzle") + 1])
+            promote = int(cmd[cmd.index("--evo-promote") + 1])
+            expected.remove((swizzle, promote))
+        self.assertFalse(expected)
+        self.assertEqual(summary["best"]["genome"], {"swizzle_m": 16, "promote_tiles": 4})
+
+    def test_failed_trials_do_not_produce_a_winner(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tuner.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 1)
+            summary = tuner.run_evolution(Path("suite"), Path(tmp), 1, 1)
+        self.assertIsNone(summary["best"])
+
+
+if __name__ == "__main__":
+    unittest.main()

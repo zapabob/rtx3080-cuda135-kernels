@@ -15,6 +15,7 @@
 #include <iomanip>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,6 +24,29 @@ namespace rtx3080 {
 namespace {
 
 constexpr double kTwoPi = 6.28318530717958647692;
+
+struct MatrixError {
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    bool finite = true;
+};
+
+MatrixError compare_matrix(const std::vector<float>& output, const std::vector<float>& reference) {
+    if (output.size() != reference.size()) throw std::invalid_argument("Matrix sizes differ");
+    MatrixError errors;
+    for (std::size_t i = 0; i < output.size(); ++i) {
+        const double actual = output[i];
+        const double expected = reference[i];
+        if (!std::isfinite(actual) || !std::isfinite(expected)) {
+            errors.finite = false;
+            continue;
+        }
+        const double diff = std::abs(actual - expected);
+        errors.max_abs = std::max(errors.max_abs, diff);
+        errors.max_rel = std::max(errors.max_rel, diff / std::max(1.0, std::abs(expected)));
+    }
+    return errors;
+}
 
 KernelBenchmarkMetrics run_gemm_benchmark(bool verify_only, const CudaStream& stream) {
     const int m = verify_only ? 512 : 2048;
@@ -413,26 +437,16 @@ KernelBenchmarkMetrics run_w4a16_gemm_benchmark(bool verify_only, const CudaStre
     d_c_ref.copy_to_host(h_ref.data(), h_ref.size(), stream.get());
     stream.synchronize();
 
-    double max_abs = 0.0;
-    double max_rel = 0.0;
-    for (std::size_t i = 0; i < h_c.size(); ++i) {
-        const double diff = std::fabs(static_cast<double>(h_c[i]) - static_cast<double>(h_ref[i]));
-        const double denom = std::max(1.0, std::fabs(static_cast<double>(h_ref[i])));
-        max_abs = std::max(max_abs, diff);
-        max_rel = std::max(max_rel, diff / denom);
-    }
+    const auto errors = compare_matrix(h_c, h_ref);
 
     KernelBenchmarkMetrics metrics{};
     metrics.name = "w4a16_gemm_ampere (INT4 weights -> FP16 WMMA, 4x weight compression)";
     metrics.elapsed_ms = avg_ms;
     metrics.throughput_primary = tflops;
     metrics.primary_unit = "TFLOPS";
-    metrics.max_abs_error = max_abs;
-    metrics.max_rel_error = max_rel;
-    const auto finite = [](float v) { return std::isfinite(v); };
-    metrics.passed = std::all_of(h_c.begin(), h_c.end(), finite) &&
-                     std::all_of(h_ref.begin(), h_ref.end(), finite) &&
-                     (max_abs < 1e-2) && (max_rel < 5e-3);
+    metrics.max_abs_error = errors.max_abs;
+    metrics.max_rel_error = errors.max_rel;
+    metrics.passed = errors.finite && errors.max_abs < 1e-2 && errors.max_rel < 5e-3;
     return metrics;
 }
 
@@ -891,23 +905,16 @@ KernelBenchmarkMetrics run_evo_swizzle_gemm_benchmark(
     d_c_ref.copy_to_host(h_ref.data(), h_ref.size(), stream.get());
     stream.synchronize();
 
-    double max_abs = 0.0;
-    double max_rel = 0.0;
-    for (std::size_t i = 0; i < h_c.size(); ++i) {
-        const double diff = std::fabs(static_cast<double>(h_c[i]) - static_cast<double>(h_ref[i]));
-        const double denom = std::max(1.0, std::fabs(static_cast<double>(h_ref[i])));
-        max_abs = std::max(max_abs, diff);
-        max_rel = std::max(max_rel, diff / denom);
-    }
+    const auto errors = compare_matrix(h_c, h_ref);
 
     KernelBenchmarkMetrics metrics{};
     metrics.name = "gemm_ampere_evo_swizzle (128x128x32 L2-Swizzle + 4x2 Outer-Product 2x TC)";
     metrics.elapsed_ms = avg_ms;
     metrics.throughput_primary = tflops;
     metrics.primary_unit = "TFLOPS";
-    metrics.max_abs_error = max_abs;
-    metrics.max_rel_error = max_rel;
-    metrics.passed = (max_abs < 5e-2) && (max_rel < 2e-2);
+    metrics.max_abs_error = errors.max_abs;
+    metrics.max_rel_error = errors.max_rel;
+    metrics.passed = errors.finite && errors.max_abs < 5e-2 && errors.max_rel < 2e-2;
     return metrics;
 }
 

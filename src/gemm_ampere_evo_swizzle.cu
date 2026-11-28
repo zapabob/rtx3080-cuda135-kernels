@@ -215,8 +215,12 @@ void launch_gemm_ampere_evo_swizzle(
     // Dispatch evolutionary genome parameters (SwizzleM x PromoteIntervalTiles)
     if (swizzle_m == 4 && promote_interval_tiles <= 4) {
         detail::gemm_ampere_evo_swizzle_kernel<4, 4><<<grid, block, 0, stream>>>(d_a, d_b, d_c, m, n, k);
+    } else if (swizzle_m == 4 && promote_interval_tiles == 8) {
+        detail::gemm_ampere_evo_swizzle_kernel<4, 8><<<grid, block, 0, stream>>>(d_a, d_b, d_c, m, n, k);
     } else if (swizzle_m == 8 && promote_interval_tiles >= 8) {
         detail::gemm_ampere_evo_swizzle_kernel<8, 8><<<grid, block, 0, stream>>>(d_a, d_b, d_c, m, n, k);
+    } else if (swizzle_m == 16 && promote_interval_tiles == 8) {
+        detail::gemm_ampere_evo_swizzle_kernel<16, 8><<<grid, block, 0, stream>>>(d_a, d_b, d_c, m, n, k);
     } else if (swizzle_m == 16) {
         detail::gemm_ampere_evo_swizzle_kernel<16, 4><<<grid, block, 0, stream>>>(d_a, d_b, d_c, m, n, k);
     } else {

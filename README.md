@@ -65,6 +65,12 @@ PCI バスアドレスは `nvidia-smi --query-gpu=name,pci.bus_id --format=csv` 
 
 この例は RTX 3080 で 512 × 512 の W4A16 行列積を実行し、重みを FP16 に展開した cuBLAS の参照結果と全要素を比較します。`--kernel` は選んだ処理だけを実行します。`--list-kernels` は GPU の初期化なしで選択肢を表示します。
 
+Evo 行列積は、行タイルをまとめる幅3通りと、FP16の部分和をFP32に加える間隔2通りを選べます。次のコマンドは6通りを RTX 3080 で順番に測定し、参照出力との誤差が許容範囲に収まった候補から最速のものを記録します。GPU ごとに出力ディレクトリを分けてください。
+
+```powershell
+python .\scripts\evo_cuda_search.py --device-pci 0000:04:00.0 --exhaustive --work-dir .\build-cuda135\evo-3080
+```
+
 両方のカードに対応した実行ファイルを作る場合は、別の `-BuildDir` を指定して `-StrictSm86Only` を外します。比較測定では同じ実行ファイルを使い、カードを PCI アドレスで選んで順番に実行してください。
 
 Inkling2 の CHiPS は RTX 5060 Ti に常駐させ、RTX 3080 は独立した NVFP4、W4A16、行列積などの処理を担当できます。CHiPS の SQv2 では、重みの配置、量子化形式、attention の実装が異なります。カーネルを移植する場合は、変換と元の出力との一致を個別に検証してください。

@@ -1,9 +1,8 @@
-"""Sakana-style Evolutionary CUDA Kernel Optimizer with Prime-Base Low-Discrepancy
-(Halton / RH-motivated deterministic prime-base) initial population sampling.
+"""Tune the Evo GEMM tile order and FP32 promotion interval on one CUDA GPU.
 
-Evolves kernel hyperparameters (L2 CTA SwizzleM, FP16->FP32 K-chunk promotion interval)
-against live GPU measurements from rtx3080_kernel_suite.exe and records the Pareto-optimal
-genome for the active GPU architecture (RTX 3080 sm_86 / RTX 5060 Ti sm_120a / T4 sm_75).
+The evolutionary search starts with a deterministic Halton sample. Exhaustive search
+instead measures each compiled variant. Both select the fastest measured candidate
+that passes the numerical check for the benchmark shape.
 """
 
 from __future__ import annotations
@@ -11,9 +10,11 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import random
 import subprocess
 from dataclasses import asdict, dataclass
+from itertools import product
 from pathlib import Path
 
 LOGGER = logging.getLogger("rtx3080.evo_search")
@@ -58,10 +59,14 @@ class EvalResult:
     passed: bool
 
 
-def evaluate_genome(exe_path: Path, genome: KernelGenome, work_dir: Path) -> EvalResult:
+def evaluate_genome(
+    exe_path: Path, genome: KernelGenome, work_dir: Path, device_pci: str | None = None
+) -> EvalResult:
     report_path = work_dir / f"evo_eval_s{genome.swizzle_m}_p{genome.promote_tiles}.json"
     cmd = [
         str(exe_path),
+        "--kernel",
+        "evo-swizzle",
         "--evo-swizzle",
         str(genome.swizzle_m),
         "--evo-promote",
@@ -69,7 +74,9 @@ def evaluate_genome(exe_path: Path, genome: KernelGenome, work_dir: Path) -> Eva
         "--report",
         str(report_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if device_pci:
+        cmd.extend(["--device-pci", device_pci])
+    proc = subprocess.run(cmd, capture_output=True, check=False)
     if proc.returncode != 0 or not report_path.exists():
         LOGGER.warning("Genome %s failed execution (rc=%d)", genome, proc.returncode)
         return EvalResult(genome=genome, tflops=0.0, elapsed_ms=1e9, max_abs_error=1e9, passed=False)
@@ -77,31 +84,47 @@ def evaluate_genome(exe_path: Path, genome: KernelGenome, work_dir: Path) -> Eva
     data = json.loads(report_path.read_text(encoding="utf-8"))
     for bench in data.get("benchmarks", []):
         if "gemm_ampere_evo_swizzle" in bench["name"]:
+            tflops = float(bench["throughput"])
+            elapsed_ms = float(bench["elapsed_ms"])
+            max_abs_error = float(bench["max_abs_error"])
             return EvalResult(
                 genome=genome,
-                tflops=float(bench["throughput"]),
-                elapsed_ms=float(bench["elapsed_ms"]),
-                max_abs_error=float(bench["max_abs_error"]),
-                passed=bool(bench["passed"]),
+                tflops=tflops,
+                elapsed_ms=elapsed_ms,
+                max_abs_error=max_abs_error,
+                passed=(
+                    bench["passed"] is True
+                    and math.isfinite(tflops) and tflops > 0
+                    and math.isfinite(elapsed_ms) and elapsed_ms > 0
+                    and math.isfinite(max_abs_error)
+                ),
             )
     return EvalResult(genome=genome, tflops=0.0, elapsed_ms=1e9, max_abs_error=1e9, passed=False)
 
 
-def run_evolution(exe_path: Path, work_dir: Path, generations: int, pop_size: int) -> dict[str, object]:
+def run_evolution(
+    exe_path: Path, work_dir: Path, generations: int, pop_size: int,
+    *, device_pci: str | None = None, exhaustive: bool = False,
+) -> dict[str, object]:
+    if generations < 1 or pop_size < 1:
+        raise ValueError("generations and population size must be positive")
     work_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(20261128)
     cache: dict[KernelGenome, EvalResult] = {}
 
     # Prime-base low-discrepancy initial population for uniform search-space coverage
     population: list[KernelGenome] = []
-    for idx in range(1, pop_size + 1):
-        u0 = radical_inverse(idx, PRIME_BASES[0])
-        u1 = radical_inverse(idx, PRIME_BASES[1])
-        g = KernelGenome(
-            swizzle_m=SWIZZLE_CHOICES[int(u0 * len(SWIZZLE_CHOICES)) % len(SWIZZLE_CHOICES)],
-            promote_tiles=PROMOTE_CHOICES[int(u1 * len(PROMOTE_CHOICES)) % len(PROMOTE_CHOICES)],
-        )
-        population.append(g)
+    if exhaustive:
+        population = [KernelGenome(s, p) for s, p in product(SWIZZLE_CHOICES, PROMOTE_CHOICES)]
+        generations = 1
+    else:
+        for idx in range(1, pop_size + 1):
+            u0 = radical_inverse(idx, PRIME_BASES[0])
+            u1 = radical_inverse(idx, PRIME_BASES[1])
+            population.append(KernelGenome(
+                swizzle_m=SWIZZLE_CHOICES[int(u0 * len(SWIZZLE_CHOICES))],
+                promote_tiles=PROMOTE_CHOICES[int(u1 * len(PROMOTE_CHOICES))],
+            ))
 
     history: list[dict[str, object]] = []
     best: EvalResult | None = None
@@ -110,7 +133,7 @@ def run_evolution(exe_path: Path, work_dir: Path, generations: int, pop_size: in
         scored: list[EvalResult] = []
         for genome in population:
             if genome not in cache:
-                cache[genome] = evaluate_genome(exe_path, genome, work_dir)
+                cache[genome] = evaluate_genome(exe_path, genome, work_dir, device_pci)
             res = cache[genome]
             scored.append(res)
             if res.passed and (best is None or res.tflops > best.tflops):
@@ -139,6 +162,8 @@ def run_evolution(exe_path: Path, work_dir: Path, generations: int, pop_size: in
             }
         )
 
+        if gen + 1 == generations:
+            break
         # Elitism + crossover + mutation
         elites = [r.genome for r in scored[:2]]
         next_pop = list(elites)
@@ -154,6 +179,8 @@ def run_evolution(exe_path: Path, work_dir: Path, generations: int, pop_size: in
         population = next_pop
 
     summary = {
+        "device_pci": device_pci,
+        "search": "exhaustive" if exhaustive else "evolution",
         "best": asdict(best) if best is not None else None,
         "evaluated_unique_genomes": [asdict(v) for v in cache.values()],
         "history": history,
@@ -181,10 +208,17 @@ def main() -> int:
     )
     parser.add_argument("--generations", type=int, default=3, help="Number of evolutionary generations")
     parser.add_argument("--pop-size", type=int, default=6, help="Population size per generation")
+    parser.add_argument("--device-pci", help="PCI bus address passed to every CUDA trial")
+    parser.add_argument("--exhaustive", action="store_true", help="Measure all six compiled variants once")
     args = parser.parse_args()
 
-    run_evolution(args.exe, args.work_dir, args.generations, args.pop_size)
-    return 0
+    if args.generations < 1 or args.pop_size < 1:
+        parser.error("--generations and --pop-size must be positive")
+    summary = run_evolution(
+        args.exe, args.work_dir, args.generations, args.pop_size,
+        device_pci=args.device_pci, exhaustive=args.exhaustive,
+    )
+    return 0 if summary["best"] is not None else 1
 
 
 if __name__ == "__main__":
