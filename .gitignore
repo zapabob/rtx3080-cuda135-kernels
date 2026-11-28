@@ -1,0 +1,23 @@
+# Build artifacts
+build*/
+out/
+*.exe
+*.lib
+*.obj
+*.pdb
+*.exp
+*.ilk
+*.ptx
+*.cubin
+
+# IDE & OS
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+
+# Python
+__pycache__/
+*.pyc
+.venv/

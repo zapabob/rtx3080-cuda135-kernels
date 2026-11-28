@@ -1,0 +1,852 @@
+#include "rtx3080/cuda_runtime_utils.hpp"
+#include "rtx3080/kernels.hpp"
+
+#include <cublas_v2.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <iomanip>
+#include <random>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace rtx3080 {
+namespace {
+
+constexpr double kTwoPi = 6.28318530717958647692;
+
+KernelBenchmarkMetrics run_gemm_benchmark(bool verify_only, const CudaStream& stream) {
+    const int m = verify_only ? 512 : 2048;
+    const int n = verify_only ? 512 : 2048;
+    const int k = verify_only ? 512 : 2048;
+    const int warmup_iters = verify_only ? 1 : 5;
+    const int bench_iters = verify_only ? 1 : 20;
+
+    std::mt19937 rng(42U);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    std::vector<__half> h_a(static_cast<std::size_t>(m) * k);
+    std::vector<__half> h_b(static_cast<std::size_t>(k) * n);
+    for (auto& v : h_a) v = __float2half(dist(rng));
+    for (auto& v : h_b) v = __float2half(dist(rng));
+
+    DeviceBuffer<__half> d_a(h_a.size());
+    DeviceBuffer<__half> d_b(h_b.size());
+    DeviceBuffer<float> d_c(static_cast<std::size_t>(m) * n);
+    DeviceBuffer<float> d_c_ref(static_cast<std::size_t>(m) * n);
+
+    d_a.copy_from_host(h_a.data(), h_a.size(), stream.get());
+    d_b.copy_from_host(h_b.data(), h_b.size(), stream.get());
+    d_c.zero_async(stream.get());
+    d_c_ref.zero_async(stream.get());
+
+    // Reference: cuBLAS FP16->FP32 Tensor Core GEMM
+    // Row-major C = A * B is equivalent to column-major C^T = B^T * A^T
+    CublasHandle cublas;
+    cublas.set_stream(stream.get());
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    RTX3080_CUBLAS_CHECK(cublasGemmEx(
+        cublas.get(),
+        CUBLAS_OP_N,
+        CUBLAS_OP_N,
+        n,
+        m,
+        k,
+        &alpha,
+        d_b.data(),
+        CUDA_R_16F,
+        n,
+        d_a.data(),
+        CUDA_R_16F,
+        k,
+        &beta,
+        d_c_ref.data(),
+        CUDA_R_32F,
+        n,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+    for (int i = 0; i < warmup_iters; ++i) {
+        launch_gemm_ampere_wmma_async(d_a.data(), d_b.data(), d_c.data(), m, n, k, stream.get());
+    }
+    stream.synchronize();
+
+    CudaEvent start_ev;
+    CudaEvent stop_ev;
+    start_ev.record(stream.get());
+    for (int i = 0; i < bench_iters; ++i) {
+        launch_gemm_ampere_wmma_async(d_a.data(), d_b.data(), d_c.data(), m, n, k, stream.get());
+    }
+    stop_ev.record(stream.get());
+    stop_ev.synchronize();
+
+    const double avg_ms = static_cast<double>(CudaEvent::elapsed_ms(start_ev, stop_ev)) / bench_iters;
+    const double flops = 2.0 * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k);
+    const double tflops = (flops / (avg_ms * 1e-3)) / 1e12;
+
+    std::vector<float> h_c(d_c.size());
+    std::vector<float> h_ref(d_c_ref.size());
+    d_c.copy_to_host(h_c.data(), h_c.size(), stream.get());
+    d_c_ref.copy_to_host(h_ref.data(), h_ref.size(), stream.get());
+    stream.synchronize();
+
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    for (std::size_t i = 0; i < h_c.size(); ++i) {
+        const double diff = std::fabs(static_cast<double>(h_c[i]) - static_cast<double>(h_ref[i]));
+        const double denom = std::max(1.0, std::fabs(static_cast<double>(h_ref[i])));
+        max_abs = std::max(max_abs, diff);
+        max_rel = std::max(max_rel, diff / denom);
+    }
+
+    KernelBenchmarkMetrics metrics{};
+    metrics.name = "gemm_ampere_wmma_async (FP16->FP32 cp.async 3-stage)";
+    metrics.elapsed_ms = avg_ms;
+    metrics.throughput_primary = tflops;
+    metrics.primary_unit = "TFLOPS";
+    metrics.max_abs_error = max_abs;
+    metrics.max_rel_error = max_rel;
+    metrics.passed = (max_abs < 1e-2) && (max_rel < 5e-3);
+    return metrics;
+}
+
+KernelBenchmarkMetrics run_memory_bound_benchmark(
+    bool verify_only,
+    bool enable_l2_persisting,
+    const CudaStream& stream) {
+    // cols = 16384 -> 64 KB dynamic shared memory per block (>48 KB opt-in for Ampere 100KB/SM!)
+    const int rows = verify_only ? 32 : 1024;
+    const int cols = 16384;
+    const float eps = 1e-5f;
+    const int warmup_iters = verify_only ? 1 : 5;
+    const int bench_iters = verify_only ? 1 : 25;
+
+    std::mt19937 rng(1337U);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+
+    std::vector<float> h_in(static_cast<std::size_t>(rows) * cols);
+    std::vector<float> h_w(static_cast<std::size_t>(cols));
+    for (auto& v : h_in) v = dist(rng);
+    for (auto& v : h_w) v = 0.5f + 0.25f * dist(rng);
+
+    DeviceBuffer<float> d_in(h_in.size());
+    DeviceBuffer<float> d_w(h_w.size());
+    DeviceBuffer<float> d_out(h_in.size());
+
+    d_in.copy_from_host(h_in.data(), h_in.size(), stream.get());
+    d_w.copy_from_host(h_w.data(), h_w.size(), stream.get());
+
+    for (int i = 0; i < warmup_iters; ++i) {
+        launch_fused_softmax_rmsnorm_ampere(
+            d_in.data(), d_w.data(), d_out.data(), rows, cols, eps, enable_l2_persisting, stream.get());
+    }
+    stream.synchronize();
+
+    CudaEvent start_ev;
+    CudaEvent stop_ev;
+    start_ev.record(stream.get());
+    for (int i = 0; i < bench_iters; ++i) {
+        launch_fused_softmax_rmsnorm_ampere(
+            d_in.data(), d_w.data(), d_out.data(), rows, cols, eps, enable_l2_persisting, stream.get());
+    }
+    stop_ev.record(stream.get());
+    stop_ev.synchronize();
+
+    if (enable_l2_persisting) {
+        RTX3080_CUDA_CHECK(cudaCtxResetPersistingL2Cache());
+    }
+
+    const double avg_ms = static_cast<double>(CudaEvent::elapsed_ms(start_ev, stop_ev)) / bench_iters;
+    // Traffic: read input (rows*cols) + read weight (cols, cached) + write output (rows*cols)
+    const double bytes = (2.0 * static_cast<double>(rows) * cols + static_cast<double>(cols)) * sizeof(float);
+    const double gbps = (bytes / (avg_ms * 1e-3)) / 1e9;
+
+    std::vector<float> h_out(h_in.size());
+    d_out.copy_to_host(h_out.data(), h_out.size(), stream.get());
+    stream.synchronize();
+
+    // Verify first 4 rows against FP64 CPU reference
+    const int check_rows = std::min(rows, 4);
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    std::vector<double> probs(static_cast<std::size_t>(cols));
+    for (int r = 0; r < check_rows; ++r) {
+        const std::size_t base = static_cast<std::size_t>(r) * cols;
+        double max_v = -1e30;
+        for (int c = 0; c < cols; ++c) {
+            max_v = std::max(max_v, static_cast<double>(h_in[base + c]));
+        }
+        double sum_exp = 0.0;
+        for (int c = 0; c < cols; ++c) {
+            probs[c] = std::exp(static_cast<double>(h_in[base + c]) - max_v);
+            sum_exp += probs[c];
+        }
+        double sq_sum = 0.0;
+        for (int c = 0; c < cols; ++c) {
+            probs[c] /= sum_exp;
+            sq_sum += probs[c] * probs[c];
+        }
+        const double inv_rms = 1.0 / std::sqrt(sq_sum / static_cast<double>(cols) + static_cast<double>(eps));
+        for (int c = 0; c < cols; ++c) {
+            const double ref = probs[c] * inv_rms * static_cast<double>(h_w[c]);
+            const double got = static_cast<double>(h_out[base + c]);
+            const double diff = std::fabs(got - ref);
+            const double denom = std::max(1.0, std::fabs(ref));
+            max_abs = std::max(max_abs, diff);
+            max_rel = std::max(max_rel, diff / denom);
+        }
+    }
+
+    KernelBenchmarkMetrics metrics{};
+    metrics.name = enable_l2_persisting
+        ? "fused_softmax_rmsnorm_ampere (64KB SMEM + L2 Persisting ON)"
+        : "fused_softmax_rmsnorm_ampere (64KB SMEM + L2 Persisting OFF)";
+    metrics.elapsed_ms = avg_ms;
+    metrics.throughput_primary = gbps;
+    metrics.primary_unit = "GB/s";
+    metrics.max_abs_error = max_abs;
+    metrics.max_rel_error = max_rel;
+    metrics.passed = (max_abs < 1e-4) && (max_rel < 1e-4);
+    return metrics;
+}
+
+KernelBenchmarkMetrics run_warp_compute_benchmark(bool verify_only, const CudaStream& stream) {
+    const std::size_t n = verify_only ? 262144U : (16U * 1024U * 1024U);
+    const float threshold = 0.35f;
+    const int warmup_iters = verify_only ? 1 : 5;
+    const int bench_iters = verify_only ? 1 : 30;
+
+    std::mt19937 rng(2026U);
+    std::uniform_real_distribution<float> phase_dist(0.0f, 1.0f);
+    std::uniform_real_distribution<float> amp_dist(0.1f, 1.5f);
+
+    std::vector<float> h_phase(n);
+    std::vector<float> h_amp(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        h_phase[i] = phase_dist(rng);
+        h_amp[i] = amp_dist(rng);
+    }
+
+    DeviceBuffer<float> d_phase(n);
+    DeviceBuffer<float> d_amp(n);
+    DeviceBuffer<float> d_out(n);
+    DeviceBuffer<float> d_energy(1);
+    DeviceBuffer<std::uint32_t> d_count(1);
+
+    d_phase.copy_from_host(h_phase.data(), n, stream.get());
+    d_amp.copy_from_host(h_amp.data(), n, stream.get());
+
+    for (int i = 0; i < warmup_iters; ++i) {
+        d_energy.zero_async(stream.get());
+        d_count.zero_async(stream.get());
+        launch_warp_wave_sim_cuda135(
+            d_phase.data(), d_amp.data(), d_out.data(), d_energy.data(), d_count.data(), n, threshold, stream.get());
+    }
+    stream.synchronize();
+
+    CudaEvent start_ev;
+    CudaEvent stop_ev;
+    start_ev.record(stream.get());
+    for (int i = 0; i < bench_iters; ++i) {
+        d_energy.zero_async(stream.get());
+        d_count.zero_async(stream.get());
+        launch_warp_wave_sim_cuda135(
+            d_phase.data(), d_amp.data(), d_out.data(), d_energy.data(), d_count.data(), n, threshold, stream.get());
+    }
+    stop_ev.record(stream.get());
+    stop_ev.synchronize();
+
+    const double avg_ms = static_cast<double>(CudaEvent::elapsed_ms(start_ev, stop_ev)) / bench_iters;
+    const double bytes = 3.0 * static_cast<double>(n) * sizeof(float);
+    const double gbps = (bytes / (avg_ms * 1e-3)) / 1e9;
+
+    // Fresh single run for exact count/energy verification
+    d_energy.zero_async(stream.get());
+    d_count.zero_async(stream.get());
+    launch_warp_wave_sim_cuda135(
+        d_phase.data(), d_amp.data(), d_out.data(), d_energy.data(), d_count.data(), n, threshold, stream.get());
+
+    std::vector<float> h_out(n);
+    float gpu_energy = 0.0f;
+    std::uint32_t gpu_count = 0U;
+    d_out.copy_to_host(h_out.data(), n, stream.get());
+    d_energy.copy_to_host(&gpu_energy, 1, stream.get());
+    d_count.copy_to_host(&gpu_count, 1, stream.get());
+    stream.synchronize();
+
+    double max_abs = 0.0;
+    double ref_energy = 0.0;
+    std::uint32_t ref_count = 0U;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double angle = kTwoPi * static_cast<double>(h_phase[i]);
+        const double ref_sig = static_cast<double>(h_amp[i]) * (std::sin(angle) + 0.5 * std::cos(angle));
+        max_abs = std::max(max_abs, std::fabs(static_cast<double>(h_out[i]) - ref_sig));
+        if (std::fabs(ref_sig) >= static_cast<double>(threshold)) {
+            ref_energy += ref_sig * ref_sig;
+            ref_count += 1U;
+        }
+    }
+
+    const double energy_rel = std::fabs(static_cast<double>(gpu_energy) - ref_energy) / std::max(1.0, ref_energy);
+    const double count_rel = std::fabs(static_cast<double>(gpu_count) - static_cast<double>(ref_count)) /
+                             std::max(1.0, static_cast<double>(ref_count));
+
+    KernelBenchmarkMetrics metrics{};
+    metrics.name = "warp_wave_sim_cuda135 (__sincos2pif + warp-aggregated atomics)";
+    metrics.elapsed_ms = avg_ms;
+    metrics.throughput_primary = gbps;
+    metrics.primary_unit = "GB/s";
+    metrics.max_abs_error = max_abs;
+    metrics.max_rel_error = std::max(energy_rel, count_rel);
+    // __sincos2pif is a fast approximate intrinsic (~1e-3..1e-5 ULP tolerance)
+    metrics.passed = (max_abs < 2e-3) && (energy_rel < 2e-3) && (count_rel < 2e-3);
+    return metrics;
+}
+
+KernelBenchmarkMetrics run_w4a16_gemm_benchmark(bool verify_only, const CudaStream& stream) {
+    const int m = verify_only ? 512 : 2048;
+    const int n = verify_only ? 512 : 2048;
+    const int k = verify_only ? 512 : 2048;
+    const int num_groups = k / kW4A16GroupSize;
+    const int warmup_iters = verify_only ? 1 : 5;
+    const int bench_iters = verify_only ? 1 : 20;
+
+    std::mt19937 rng(3080U);
+    std::uniform_real_distribution<float> act_dist(-0.5f, 0.5f);
+    std::uniform_int_distribution<int> q4_dist(-8, 7);
+    std::uniform_real_distribution<float> scale_dist(0.02f, 0.08f);
+
+    std::vector<__half> h_a(static_cast<std::size_t>(m) * k);
+    for (auto& v : h_a) v = __float2half(act_dist(rng));
+
+    std::vector<__half> h_scales(static_cast<std::size_t>(num_groups) * n);
+    for (auto& s : h_scales) s = __float2half(scale_dist(rng));
+
+    std::vector<std::uint8_t> h_b_q4(static_cast<std::size_t>(k) * (n / 2));
+    std::vector<__half> h_b_fp16_ref(static_cast<std::size_t>(k) * n);
+    for (int row = 0; row < k; ++row) {
+        const int grp = row / kW4A16GroupSize;
+        for (int col = 0; col < n; col += 2) {
+            const int q0 = q4_dist(rng);
+            const int q1 = q4_dist(rng);
+            const std::uint8_t u0 = static_cast<std::uint8_t>(q0 + 8);
+            const std::uint8_t u1 = static_cast<std::uint8_t>(q1 + 8);
+            h_b_q4[static_cast<std::size_t>(row) * (n / 2) + (col / 2)] =
+                static_cast<std::uint8_t>((u1 << 4) | (u0 & 0x0FU));
+
+            const float s0 = __half2float(h_scales[static_cast<std::size_t>(grp) * n + col]);
+            const float s1 = __half2float(h_scales[static_cast<std::size_t>(grp) * n + col + 1]);
+            h_b_fp16_ref[static_cast<std::size_t>(row) * n + col] = __float2half(static_cast<float>(q0) * s0);
+            h_b_fp16_ref[static_cast<std::size_t>(row) * n + col + 1] = __float2half(static_cast<float>(q1) * s1);
+        }
+    }
+
+    DeviceBuffer<__half> d_a(h_a.size());
+    DeviceBuffer<std::uint8_t> d_b_q4(h_b_q4.size());
+    DeviceBuffer<__half> d_scales(h_scales.size());
+    DeviceBuffer<__half> d_b_fp16_ref(h_b_fp16_ref.size());
+    DeviceBuffer<float> d_c(static_cast<std::size_t>(m) * n);
+    DeviceBuffer<float> d_c_ref(static_cast<std::size_t>(m) * n);
+
+    d_a.copy_from_host(h_a.data(), h_a.size(), stream.get());
+    d_b_q4.copy_from_host(h_b_q4.data(), h_b_q4.size(), stream.get());
+    d_scales.copy_from_host(h_scales.data(), h_scales.size(), stream.get());
+    d_b_fp16_ref.copy_from_host(h_b_fp16_ref.data(), h_b_fp16_ref.size(), stream.get());
+
+    // Reference via cuBLAS on dequantized FP16 matrix
+    CublasHandle cublas;
+    cublas.set_stream(stream.get());
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    RTX3080_CUBLAS_CHECK(cublasGemmEx(
+        cublas.get(),
+        CUBLAS_OP_N,
+        CUBLAS_OP_N,
+        n,
+        m,
+        k,
+        &alpha,
+        d_b_fp16_ref.data(),
+        CUDA_R_16F,
+        n,
+        d_a.data(),
+        CUDA_R_16F,
+        k,
+        &beta,
+        d_c_ref.data(),
+        CUDA_R_32F,
+        n,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+    for (int i = 0; i < warmup_iters; ++i) {
+        launch_w4a16_gemm_ampere(d_a.data(), d_b_q4.data(), d_scales.data(), d_c.data(), m, n, k, stream.get());
+    }
+    stream.synchronize();
+
+    CudaEvent start_ev;
+    CudaEvent stop_ev;
+    start_ev.record(stream.get());
+    for (int i = 0; i < bench_iters; ++i) {
+        launch_w4a16_gemm_ampere(d_a.data(), d_b_q4.data(), d_scales.data(), d_c.data(), m, n, k, stream.get());
+    }
+    stop_ev.record(stream.get());
+    stop_ev.synchronize();
+
+    const double avg_ms = static_cast<double>(CudaEvent::elapsed_ms(start_ev, stop_ev)) / bench_iters;
+    const double flops = 2.0 * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k);
+    const double tflops = (flops / (avg_ms * 1e-3)) / 1e12;
+
+    std::vector<float> h_c(d_c.size());
+    std::vector<float> h_ref(d_c_ref.size());
+    d_c.copy_to_host(h_c.data(), h_c.size(), stream.get());
+    d_c_ref.copy_to_host(h_ref.data(), h_ref.size(), stream.get());
+    stream.synchronize();
+
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    for (std::size_t i = 0; i < h_c.size(); ++i) {
+        const double diff = std::fabs(static_cast<double>(h_c[i]) - static_cast<double>(h_ref[i]));
+        const double denom = std::max(1.0, std::fabs(static_cast<double>(h_ref[i])));
+        max_abs = std::max(max_abs, diff);
+        max_rel = std::max(max_rel, diff / denom);
+    }
+
+    KernelBenchmarkMetrics metrics{};
+    metrics.name = "w4a16_gemm_ampere (INT4 weights -> FP16 WMMA, 4x weight compression)";
+    metrics.elapsed_ms = avg_ms;
+    metrics.throughput_primary = tflops;
+    metrics.primary_unit = "TFLOPS";
+    metrics.max_abs_error = max_abs;
+    metrics.max_rel_error = max_rel;
+    metrics.passed = (max_abs < 1e-2) && (max_rel < 5e-3);
+    return metrics;
+}
+
+KernelBenchmarkMetrics run_flash_attention2_benchmark(bool verify_only, const CudaStream& stream) {
+    const int batch_heads = verify_only ? 4 : 32;
+    const int seq_len = verify_only ? 128 : 512;
+    const int head_dim = 64;
+    const bool causal = true;
+    const int warmup_iters = verify_only ? 1 : 5;
+    const int bench_iters = verify_only ? 1 : 20;
+
+    const std::size_t elems = static_cast<std::size_t>(batch_heads) * seq_len * head_dim;
+    std::mt19937 rng(202611U);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    std::vector<float> h_q(elems);
+    std::vector<float> h_k(elems);
+    std::vector<float> h_v(elems);
+    for (std::size_t i = 0; i < elems; ++i) {
+        h_q[i] = dist(rng);
+        h_k[i] = dist(rng);
+        h_v[i] = dist(rng);
+    }
+
+    DeviceBuffer<float> d_q(elems);
+    DeviceBuffer<float> d_k(elems);
+    DeviceBuffer<float> d_v(elems);
+    DeviceBuffer<float> d_o(elems);
+
+    d_q.copy_from_host(h_q.data(), elems, stream.get());
+    d_k.copy_from_host(h_k.data(), elems, stream.get());
+    d_v.copy_from_host(h_v.data(), elems, stream.get());
+
+    for (int i = 0; i < warmup_iters; ++i) {
+        launch_flash_attention2_ampere(
+            d_q.data(), d_k.data(), d_v.data(), d_o.data(), batch_heads, seq_len, head_dim, causal, stream.get());
+    }
+    stream.synchronize();
+
+    CudaEvent start_ev;
+    CudaEvent stop_ev;
+    start_ev.record(stream.get());
+    for (int i = 0; i < bench_iters; ++i) {
+        launch_flash_attention2_ampere(
+            d_q.data(), d_k.data(), d_v.data(), d_o.data(), batch_heads, seq_len, head_dim, causal, stream.get());
+    }
+    stop_ev.record(stream.get());
+    stop_ev.synchronize();
+
+    const double avg_ms = static_cast<double>(CudaEvent::elapsed_ms(start_ev, stop_ev)) / bench_iters;
+    // Causal FlashAttention-2 FLOPs ~= 2 * B*H * N^2 * D (half of 4*B*H*N^2*D due to causal triangle)
+    const double flops = 2.0 * static_cast<double>(batch_heads) * seq_len * seq_len * head_dim;
+    const double tflops = (flops / (avg_ms * 1e-3)) / 1e12;
+
+    std::vector<float> h_o(elems);
+    d_o.copy_to_host(h_o.data(), elems, stream.get());
+    stream.synchronize();
+
+    // Verify first batch_head against FP64 CPU Causal Attention reference
+    const double scale = 1.0 / std::sqrt(static_cast<double>(head_dim));
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    std::vector<double> probs(static_cast<std::size_t>(seq_len));
+    for (int r = 0; r < seq_len; ++r) {
+        const int col_limit = causal ? (r + 1) : seq_len;
+        double m_val = -1e30;
+        for (int c = 0; c < col_limit; ++c) {
+            double dot = 0.0;
+            for (int d = 0; d < head_dim; ++d) {
+                dot += static_cast<double>(h_q[r * head_dim + d]) * static_cast<double>(h_k[c * head_dim + d]);
+            }
+            probs[c] = dot * scale;
+            m_val = std::max(m_val, probs[c]);
+        }
+        double sum_exp = 0.0;
+        for (int c = 0; c < col_limit; ++c) {
+            probs[c] = std::exp(probs[c] - m_val);
+            sum_exp += probs[c];
+        }
+        for (int d = 0; d < head_dim; ++d) {
+            double acc = 0.0;
+            for (int c = 0; c < col_limit; ++c) {
+                acc += (probs[c] / sum_exp) * static_cast<double>(h_v[c * head_dim + d]);
+            }
+            const double got = static_cast<double>(h_o[r * head_dim + d]);
+            const double diff = std::fabs(got - acc);
+            const double denom = std::max(1.0, std::fabs(acc));
+            max_abs = std::max(max_abs, diff);
+            max_rel = std::max(max_rel, diff / denom);
+        }
+    }
+
+    KernelBenchmarkMetrics metrics{};
+    metrics.name = "flash_attention2_ampere (Causal O(N) tiled Online Softmax, D=64)";
+    metrics.elapsed_ms = avg_ms;
+    metrics.throughput_primary = tflops;
+    metrics.primary_unit = "TFLOPS";
+    metrics.max_abs_error = max_abs;
+    metrics.max_rel_error = max_rel;
+    metrics.passed = (max_abs < 1e-4) && (max_rel < 1e-4);
+    return metrics;
+}
+
+KernelBenchmarkMetrics run_nvfp4_bridge_benchmark(bool verify_only, const CudaStream& stream) {
+    const std::size_t n = verify_only ? (256U * 1024U) : (16U * 1024U * 1024U);
+    const std::size_t num_blocks = n / kNvfp4BlockSize;
+    const float global_scale = 1.0f;
+    const int warmup_iters = verify_only ? 1 : 5;
+    const int bench_iters = verify_only ? 1 : 30;
+
+    std::mt19937 rng(5060U);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+
+    std::vector<__half> h_src(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        h_src[i] = __float2half(std::clamp(dist(rng), -6.0f, 6.0f));
+    }
+
+    DeviceBuffer<__half> d_src(n);
+    DeviceBuffer<__nv_fp4x2_storage_t> d_fp4(n / 2U);
+    DeviceBuffer<__nv_fp8_e4m3> d_scales(num_blocks);
+    DeviceBuffer<__half> d_dst(n);
+
+    d_src.copy_from_host(h_src.data(), n, stream.get());
+
+    for (int i = 0; i < warmup_iters; ++i) {
+        launch_quantize_fp16_to_nvfp4(d_src.data(), d_fp4.data(), d_scales.data(), n, global_scale, stream.get());
+        launch_dequantize_nvfp4_to_fp16(d_fp4.data(), d_scales.data(), d_dst.data(), n, global_scale, stream.get());
+    }
+    stream.synchronize();
+
+    CudaEvent start_ev;
+    CudaEvent stop_ev;
+    start_ev.record(stream.get());
+    for (int i = 0; i < bench_iters; ++i) {
+        launch_quantize_fp16_to_nvfp4(d_src.data(), d_fp4.data(), d_scales.data(), n, global_scale, stream.get());
+        launch_dequantize_nvfp4_to_fp16(d_fp4.data(), d_scales.data(), d_dst.data(), n, global_scale, stream.get());
+    }
+    stop_ev.record(stream.get());
+    stop_ev.synchronize();
+
+    const double avg_ms = static_cast<double>(CudaEvent::elapsed_ms(start_ev, stop_ev)) / bench_iters;
+    // Total traffic for roundtrip (FP16 read + FP4/FP8 write + FP4/FP8 read + FP16 write)
+    const double bytes = static_cast<double>(n) * (2.0 + 0.5625 + 0.5625 + 2.0);
+    const double gbps = (bytes / (avg_ms * 1e-3)) / 1e9;
+
+    std::vector<__half> h_dst(n);
+    d_dst.copy_to_host(h_dst.data(), n, stream.get());
+    stream.synchronize();
+
+    double signal_power = 0.0;
+    double noise_power = 0.0;
+    double max_abs = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double x = static_cast<double>(__half2float(h_src[i]));
+        const double y = static_cast<double>(__half2float(h_dst[i]));
+        const double err = x - y;
+        signal_power += x * x;
+        noise_power += err * err;
+        max_abs = std::max(max_abs, std::fabs(err));
+    }
+    const double rmse = std::sqrt(noise_power / static_cast<double>(n));
+    const double sqnr_db = 10.0 * std::log10(signal_power / std::max(1e-12, noise_power));
+    {
+        std::ostringstream oss;
+        oss << "NVFP4 roundtrip quality: SQNR=" << std::fixed << std::setprecision(2) << sqnr_db
+            << " dB, RMSE=" << std::setprecision(4) << rmse;
+        log_info("NVFP4", oss.str());
+    }
+
+    KernelBenchmarkMetrics metrics{};
+    metrics.name = "nvfp4_bridge_blackwell (FP16<->NVFP4 E2M1 + FP8 E4M3 16-elem block)";
+    metrics.elapsed_ms = avg_ms;
+    metrics.throughput_primary = gbps;
+    metrics.primary_unit = "GB/s";
+    metrics.max_abs_error = max_abs;
+    metrics.max_rel_error = rmse;  // Report RMSE in rel slot for quantization fidelity
+    // Theoretical SQNR for NVFP4 (E2M1 + 16-elem FP8 block scale) on N(0,1) is ~16-18 dB
+    metrics.passed = (sqnr_db >= 14.0) && (rmse < 0.25);
+    return metrics;
+}
+
+KernelBenchmarkMetrics run_nvfp4_tensorcore_compat_benchmark(bool verify_only, const CudaStream& stream) {
+    const int m = verify_only ? 512 : 2048;
+    const int n = verify_only ? 512 : 2048;
+    const int k = verify_only ? 512 : 2048;
+    const float global_scale = 1.0f;
+    const int warmup_iters = verify_only ? 1 : 5;
+    const int bench_iters = verify_only ? 1 : 20;
+
+    std::mt19937 rng(12086U);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    std::vector<__half> h_a(static_cast<std::size_t>(m) * k);
+    std::vector<__half> h_b_fp16(static_cast<std::size_t>(k) * n);
+    for (auto& v : h_a) v = __float2half(dist(rng));
+    for (auto& v : h_b_fp16) v = __float2half(dist(rng));
+
+    const std::size_t b_elems = h_b_fp16.size();
+    DeviceBuffer<__half> d_a(h_a.size());
+    DeviceBuffer<__half> d_b_fp16(b_elems);
+    DeviceBuffer<__nv_fp4x2_storage_t> d_b_nvfp4(b_elems / 2U);
+    DeviceBuffer<__nv_fp8_e4m3> d_b_scales(b_elems / kNvfp4BlockSize);
+    DeviceBuffer<__half> d_b_dequant(b_elems);
+    DeviceBuffer<float> d_c(static_cast<std::size_t>(m) * n);
+    DeviceBuffer<float> d_c_ref(static_cast<std::size_t>(m) * n);
+
+    d_a.copy_from_host(h_a.data(), h_a.size(), stream.get());
+    d_b_fp16.copy_from_host(h_b_fp16.data(), b_elems, stream.get());
+
+    // Quantize B into Blackwell NVFP4 format and dequantize a copy for cuBLAS exact reference
+    launch_quantize_fp16_to_nvfp4(
+        d_b_fp16.data(), d_b_nvfp4.data(), d_b_scales.data(), b_elems, global_scale, stream.get());
+    launch_dequantize_nvfp4_to_fp16(
+        d_b_nvfp4.data(), d_b_scales.data(), d_b_dequant.data(), b_elems, global_scale, stream.get());
+
+    CublasHandle cublas;
+    cublas.set_stream(stream.get());
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    RTX3080_CUBLAS_CHECK(cublasGemmEx(
+        cublas.get(),
+        CUBLAS_OP_N,
+        CUBLAS_OP_N,
+        n,
+        m,
+        k,
+        &alpha,
+        d_b_dequant.data(),
+        CUDA_R_16F,
+        n,
+        d_a.data(),
+        CUDA_R_16F,
+        k,
+        &beta,
+        d_c_ref.data(),
+        CUDA_R_32F,
+        n,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+    for (int i = 0; i < warmup_iters; ++i) {
+        launch_nvfp4_tensorcore_gemm(
+            d_a.data(), d_b_nvfp4.data(), d_b_scales.data(), global_scale, d_c.data(), m, n, k, stream.get());
+    }
+    stream.synchronize();
+
+    CudaEvent start_ev;
+    CudaEvent stop_ev;
+    start_ev.record(stream.get());
+    for (int i = 0; i < bench_iters; ++i) {
+        launch_nvfp4_tensorcore_gemm(
+            d_a.data(), d_b_nvfp4.data(), d_b_scales.data(), global_scale, d_c.data(), m, n, k, stream.get());
+    }
+    stop_ev.record(stream.get());
+    stop_ev.synchronize();
+
+    const double avg_ms = static_cast<double>(CudaEvent::elapsed_ms(start_ev, stop_ev)) / bench_iters;
+    const double flops = 2.0 * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k);
+    const double tflops = (flops / (avg_ms * 1e-3)) / 1e12;
+
+    std::vector<float> h_c(d_c.size());
+    std::vector<float> h_ref(d_c_ref.size());
+    d_c.copy_to_host(h_c.data(), h_c.size(), stream.get());
+    d_c_ref.copy_to_host(h_ref.data(), h_ref.size(), stream.get());
+    stream.synchronize();
+
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    for (std::size_t i = 0; i < h_c.size(); ++i) {
+        const double diff = std::fabs(static_cast<double>(h_c[i]) - static_cast<double>(h_ref[i]));
+        const double denom = std::max(1.0, std::fabs(static_cast<double>(h_ref[i])));
+        max_abs = std::max(max_abs, diff);
+        max_rel = std::max(max_rel, diff / denom);
+    }
+
+    KernelBenchmarkMetrics metrics{};
+    metrics.name = "nvfp4_tensorcore_compat_gemm (Ampere sm_86 <-> Blackwell sm_120a TC)";
+    metrics.elapsed_ms = avg_ms;
+    metrics.throughput_primary = tflops;
+    metrics.primary_unit = "TFLOPS";
+    metrics.max_abs_error = max_abs;
+    metrics.max_rel_error = max_rel;
+    metrics.passed = (max_abs < 1e-2) && (max_rel < 5e-3);
+    return metrics;
+}
+
+void write_json_report(
+    const std::string& path,
+    const DeviceProfile& profile,
+    int warp_occ_blocks,
+    const std::vector<KernelBenchmarkMetrics>& results) {
+    std::ofstream ofs(path, std::ios::out | std::ios::trunc);
+    if (!ofs.is_open()) {
+        throw std::runtime_error("Failed to open report path for writing: " + path);
+    }
+
+    ofs << "{\n";
+    ofs << "  \"device\": {\n";
+    ofs << "    \"name\": \"" << profile.name << "\",\n";
+    ofs << "    \"compute_capability\": \"" << profile.sm_major << "." << profile.sm_minor << "\",\n";
+    ofs << "    \"is_rtx3080_sm86\": " << (profile.is_ampere_sm86() ? "true" : "false") << ",\n";
+    ofs << "    \"sm_count\": " << profile.sm_count << ",\n";
+    ofs << "    \"l2_cache_bytes\": " << profile.l2_cache_bytes << ",\n";
+    ofs << "    \"persisting_l2_max_bytes\": " << profile.persisting_l2_max_bytes << ",\n";
+    ofs << "    \"shared_mem_per_sm_bytes\": " << profile.shared_mem_per_sm_bytes << ",\n";
+    ofs << "    \"shared_mem_per_block_optin_bytes\": " << profile.shared_mem_per_block_optin_bytes << ",\n";
+    ofs << "    \"cuda_runtime_version\": " << profile.runtime_version << ",\n";
+    ofs << "    \"cuda_driver_version\": " << profile.driver_version << ",\n";
+    ofs << "    \"warp_wave_sim_max_active_blocks_per_sm\": " << warp_occ_blocks << "\n";
+    ofs << "  },\n";
+    ofs << "  \"benchmarks\": [\n";
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        const auto& r = results[i];
+        ofs << "    {\n";
+        ofs << "      \"name\": \"" << r.name << "\",\n";
+        ofs << "      \"elapsed_ms\": " << std::fixed << std::setprecision(4) << r.elapsed_ms << ",\n";
+        ofs << "      \"throughput\": " << std::fixed << std::setprecision(3) << r.throughput_primary << ",\n";
+        ofs << "      \"unit\": \"" << r.primary_unit << "\",\n";
+        ofs << "      \"max_abs_error\": " << std::scientific << std::setprecision(3) << r.max_abs_error << ",\n";
+        ofs << "      \"max_rel_error\": " << std::scientific << std::setprecision(3) << r.max_rel_error << ",\n";
+        ofs << "      \"passed\": " << (r.passed ? "true" : "false") << "\n";
+        ofs << "    }" << ((i + 1U < results.size()) ? "," : "") << "\n";
+    }
+    ofs << "  ]\n";
+    ofs << "}\n";
+}
+
+}  // namespace
+}  // namespace rtx3080
+
+int main(int argc, char** argv) {
+    bool verify_only = false;
+    std::string report_path;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--verify-only") {
+            verify_only = true;
+        } else if (arg == "--report" && (i + 1) < argc) {
+            report_path = argv[++i];
+        }
+    }
+
+    try {
+        const auto profile = rtx3080::query_device_profile(0);
+        {
+            std::ostringstream oss;
+            oss << "GPU=" << profile.name
+                << " sm_" << profile.sm_major << profile.sm_minor
+                << " SMs=" << profile.sm_count
+                << " L2=" << (profile.l2_cache_bytes / 1024) << "KB"
+                << " PersistL2Max=" << (profile.persisting_l2_max_bytes / 1024) << "KB"
+                << " SMEM/SM=" << (profile.shared_mem_per_sm_bytes / 1024) << "KB"
+                << " OptInSMEM/Blk=" << (profile.shared_mem_per_block_optin_bytes / 1024) << "KB"
+                << " Runtime=" << profile.runtime_version
+                << " Driver=" << profile.driver_version;
+            rtx3080::log_info("Device", oss.str());
+        }
+
+        if (!profile.is_ampere_sm86()) {
+            rtx3080::log_warn(
+                "Device",
+                "Current GPU is not sm_86 (RTX 3080). Running functional & benchmark smoke test on host GPU; "
+                "native sm_86 SASS is embedded in fatbin for direct RTX 3080 execution.");
+        }
+
+        const int warp_occ_blocks = rtx3080::query_warp_wave_sim_max_active_blocks_per_sm(256);
+        {
+            std::ostringstream oss;
+            oss << "warp_wave_sim_cuda135 occupancy: max_active_blocks_per_sm=" << warp_occ_blocks
+                << " (256 threads/block)";
+            rtx3080::log_info("Occupancy", oss.str());
+        }
+
+        const auto tc_info = rtx3080::query_tensorcore_compat_info(0);
+        {
+            std::ostringstream oss;
+            oss << "TensorCore=" << tc_info.tensorcore_gen
+                << " | NVFP4Path=" << tc_info.nvfp4_exec_path
+                << " | NativeFP4TC=" << (tc_info.supports_native_nvfp4_tc ? "true" : "false");
+            rtx3080::log_info("TensorCore", oss.str());
+        }
+
+        rtx3080::CudaStream stream;
+        std::vector<rtx3080::KernelBenchmarkMetrics> results;
+        results.push_back(rtx3080::run_gemm_benchmark(verify_only, stream));
+        results.push_back(rtx3080::run_memory_bound_benchmark(verify_only, false, stream));
+        results.push_back(rtx3080::run_memory_bound_benchmark(verify_only, true, stream));
+        results.push_back(rtx3080::run_warp_compute_benchmark(verify_only, stream));
+        results.push_back(rtx3080::run_w4a16_gemm_benchmark(verify_only, stream));
+        results.push_back(rtx3080::run_flash_attention2_benchmark(verify_only, stream));
+        results.push_back(rtx3080::run_nvfp4_bridge_benchmark(verify_only, stream));
+        results.push_back(rtx3080::run_nvfp4_tensorcore_compat_benchmark(verify_only, stream));
+
+        bool all_passed = true;
+        for (const auto& r : results) {
+            std::ostringstream oss;
+            oss << r.name << " | time=" << std::fixed << std::setprecision(4) << r.elapsed_ms << " ms"
+                << " | perf=" << std::setprecision(2) << r.throughput_primary << " " << r.primary_unit
+                << " | max_abs=" << std::scientific << std::setprecision(2) << r.max_abs_error
+                << " | max_rel=" << r.max_rel_error
+                << " | status=" << (r.passed ? "PASS" : "FAIL");
+            if (r.passed) {
+                rtx3080::log_info("Benchmark", oss.str());
+            } else {
+                rtx3080::log_error("Benchmark", oss.str());
+                all_passed = false;
+            }
+        }
+
+        if (!report_path.empty()) {
+            rtx3080::write_json_report(report_path, profile, warp_occ_blocks, results);
+            rtx3080::log_info("Report", "Wrote JSON benchmark report to " + report_path);
+        }
+
+        return all_passed ? 0 : 1;
+    } catch (const std::exception& ex) {
+        rtx3080::log_error("Main", ex.what());
+        return 1;
+    }
+}
