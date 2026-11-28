@@ -24,7 +24,8 @@ class DeviceSearchTests(unittest.TestCase):
                 "max_abs_error": 0.001,
                 "passed": (swizzle, promote) != (16, 8),
             }
-            Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps({"benchmarks": [bench]}))
+            report = {"device": {"pci_bus_id": "00000000:04:00.0"}, "benchmarks": [bench]}
+            Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps(report))
             return subprocess.CompletedProcess(cmd, 0)
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(tuner.subprocess, "run", record_trial):
@@ -47,6 +48,28 @@ class DeviceSearchTests(unittest.TestCase):
             run.return_value = subprocess.CompletedProcess([], 1)
             summary = tuner.run_evolution(Path("suite"), Path(tmp), 1, 1)
         self.assertIsNone(summary["best"])
+
+    def test_stale_report_and_wrong_gpu_cannot_win(self):
+        model = tuner.KernelGenome(8, 4)
+        report = {
+            "device": {"pci_bus_id": "0000:01:00.0"},
+            "benchmarks": [{
+                "name": "gemm_ampere_evo_swizzle", "throughput": 20, "elapsed_ms": 1,
+                "max_abs_error": 0, "passed": True,
+            }],
+        }
+
+        def wrong_gpu(cmd, **kwargs):
+            Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps(report))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "evo_eval_s8_p4.json").write_text(json.dumps(report))
+            with patch.object(tuner.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+                self.assertFalse(tuner.evaluate_genome(Path("suite"), model, folder).passed)
+            with patch.object(tuner.subprocess, "run", wrong_gpu):
+                self.assertFalse(tuner.evaluate_genome(Path("suite"), model, folder, "0000:04:00.0").passed)
 
 
 if __name__ == "__main__":

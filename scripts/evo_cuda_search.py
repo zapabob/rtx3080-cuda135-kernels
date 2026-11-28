@@ -13,6 +13,7 @@ import logging
 import math
 import random
 import subprocess
+import tempfile
 from dataclasses import asdict, dataclass
 from itertools import product
 from pathlib import Path
@@ -59,6 +60,17 @@ class EvalResult:
     passed: bool
 
 
+def pci_location(address: str) -> tuple[int, int, int, int]:
+    if not isinstance(address, str):
+        raise ValueError("Expected a PCI bus address")
+    bus_device, _, function = address.partition(".")
+    parts = [int(part, 16) for part in bus_device.split(":")]
+    if len(parts) == 2:
+        parts.insert(0, 0)
+    domain, bus, device = parts
+    return domain, bus, device, int(function or "0", 16)
+
+
 def evaluate_genome(
     exe_path: Path, genome: KernelGenome, work_dir: Path, device_pci: str | None = None
 ) -> EvalResult:
@@ -71,17 +83,31 @@ def evaluate_genome(
         str(genome.swizzle_m),
         "--evo-promote",
         str(genome.promote_tiles),
-        "--report",
-        str(report_path),
     ]
     if device_pci:
         cmd.extend(["--device-pci", device_pci])
-    proc = subprocess.run(cmd, capture_output=True, check=False)
-    if proc.returncode != 0 or not report_path.exists():
+    failed = EvalResult(genome=genome, tflops=0.0, elapsed_ms=1e9, max_abs_error=1e9, passed=False)
+    with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
+        fresh = Path(tmp) / report_path.name
+        proc = subprocess.run([*cmd, "--report", str(fresh)], capture_output=True, check=False)
+        if not fresh.is_file():
+            LOGGER.warning("Genome %s produced no report (rc=%d)", genome, proc.returncode)
+            return failed
+        raw = fresh.read_text(encoding="utf-8")
+        fresh.replace(report_path)
+    if proc.returncode != 0:
         LOGGER.warning("Genome %s failed execution (rc=%d)", genome, proc.returncode)
-        return EvalResult(genome=genome, tflops=0.0, elapsed_ms=1e9, max_abs_error=1e9, passed=False)
-
-    data = json.loads(report_path.read_text(encoding="utf-8"))
+        return failed
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get("benchmarks"), list):
+            raise ValueError("Expected a benchmark report")
+        if device_pci and pci_location(data["device"]["pci_bus_id"]) != pci_location(device_pci):
+            LOGGER.warning("Genome %s ran on a different device than %s", genome, device_pci)
+            return failed
+    except (KeyError, TypeError, ValueError) as error:
+        LOGGER.warning("Invalid kernel report for %s: %s", genome, error)
+        return failed
     for bench in data.get("benchmarks", []):
         if "gemm_ampere_evo_swizzle" in bench["name"]:
             tflops = float(bench["throughput"])
@@ -99,7 +125,7 @@ def evaluate_genome(
                     and math.isfinite(max_abs_error)
                 ),
             )
-    return EvalResult(genome=genome, tflops=0.0, elapsed_ms=1e9, max_abs_error=1e9, passed=False)
+    return failed
 
 
 def run_evolution(
