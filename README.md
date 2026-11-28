@@ -1,6 +1,8 @@
 # RTX 3080 (`sm_86`) × CUDA 13.5 Kernel Optimization & Blackwell NVFP4 / Tensor Core Compat Suite
 
-![RTX 3080 x CUDA 13.5 & Blackwell NVFP4 Summary](docs/rtx3080_cuda135_twitter_card.png)
+![RTX 3080 x CUDA 13.5 Promo Banner](docs/rtx3080_cuda135_promo_nanobanana.jpg)
+
+![RTX 3080 x CUDA 13.5 Benchmark Summary](docs/rtx3080_cuda135_twitter_card.png)
 
 NVIDIA **GeForce RTX 3080 (`sm_86`)** を **CUDA Toolkit 13.5** でカーネル最適化レベルまで引き上げ、さらに **Blackwell (`sm_120a`) NVFP4 / 5th-Gen Tensor Core** および **サーバー向け Tesla T4 (`sm_75`) / Tesla V100 (`sm_70`, CUDA 12.8)** との互換性まで統合した C++20 / CUDA 20 カーネルスイートです。
 
