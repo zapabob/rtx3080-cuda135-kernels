@@ -45,6 +45,7 @@ void check_defaults_and_actions() {
             "Default evo genome changed");
     require(defaults.only_benchmark.empty(), "Default must run the full benchmark suite");
     require(!defaults.evo_sweep, "Default must not run the multi-genome sweep");
+    require(defaults.evo_repeat == 1, "Default must measure the evo benchmark once");
     require(!defaults.probe_only, "Default must not run the rate probe only");
     require(defaults.device_pci_bus.empty() && !defaults.list_kernels &&
             defaults.selected_kernel.empty(), "Default legacy selectors changed");
@@ -85,6 +86,18 @@ void check_values_and_supported_genomes() {
     require(parse({"--only", "evo_swizzle"}).only_benchmark == "evo_swizzle",
             "--only must preserve the benchmark token");
     require(parse({"--evo-sweep"}).evo_sweep, "--evo-sweep must be recognized");
+    require(parse({"--evo-sweep", "--evo-repeat", "5"}).evo_repeat == 5,
+            "--evo-repeat must be accepted with --evo-sweep");
+    require(parse({"--only", "evo_swizzle", "--evo-repeat", "7"}).evo_repeat == 7,
+            "--evo-repeat must be accepted with the single benchmark");
+    require(parse({"--kernel", "evo-swizzle", "--evo-repeat", "2"}).evo_repeat == 2,
+            "Legacy evo kernel selector must allow in-process repeats");
+    require(parse({"--evo-repeat", "64", "--evo-sweep"}).evo_repeat == 64,
+            "Maximum repeat count must be accepted");
+    reject({"--evo-repeat", "0", "--evo-sweep"}, "--evo-repeat must be between 1 and 64");
+    reject({"--evo-repeat", "65", "--evo-sweep"}, "--evo-repeat must be between 1 and 64");
+    reject({"--evo-repeat", "2"}, "--evo-repeat requires");
+    reject({"--evo-repeat", "2", "--only", "gemm"}, "--evo-repeat requires");
     require(parse({"--probe-only", "--report", report}).probe_only,
             "--probe-only must be recognized with a report path");
     require(parse({"--device-pci", "0000:04:00.0"}).device_pci_bus == "0000:04:00.0",
@@ -104,8 +117,12 @@ void check_values_and_supported_genomes() {
            "--probe-only cannot be combined");
     reject({"--list-devices", "--probe-only", "--report", report}, "cannot be combined");
     reject({"--evo-sweep", "--evo-sweep"}, "Duplicate option");
+    reject({"--evo-sweep", "--evo-repeat", "2", "--evo-repeat", "3"}, "Duplicate option");
     reject({"--probe-only", "--probe-only", "--report", "probe.json"}, "Duplicate option");
     reject({"--list-devices", "--evo-sweep"}, "cannot be combined");
+    reject({"--list-devices", "--evo-sweep", "--evo-repeat", "2"}, "cannot be combined");
+    reject({"--probe-only", "--report", report, "--evo-sweep", "--evo-repeat", "2"},
+           "--probe-only cannot be combined");
     for (const char* name : {"gemm", "memory_off", "memory_on", "warp", "w4a16", "flash",
                              "nvfp4_bridge", "nvfp4_tc", "fp16acc", "evo_swizzle", "evo_v2",
                              "ldmatrix_xor", "so8_outlier", "so8t_triality",
@@ -130,14 +147,15 @@ void check_malformed_arguments() {
     reject({"--help", "--unknown"}, "Unknown argument");
     reject({""}, "Unknown argument");
 
-    for (const char* option : {"--device", "--evo-swizzle", "--evo-promote", "--report", "--only"}) {
+    for (const char* option : {"--device", "--evo-swizzle", "--evo-promote", "--evo-repeat",
+                               "--report", "--only"}) {
         reject({option}, "Missing value");
         reject({option, ""}, "Missing value");
         reject({option, "--verify-only"}, "Missing value");
         reject({option, "--unknown"}, "Missing value");
         reject({option, "-h"}, "Missing value");
     }
-    for (const char* option : {"--device", "--evo-swizzle", "--evo-promote"}) {
+    for (const char* option : {"--device", "--evo-swizzle", "--evo-promote", "--evo-repeat"}) {
         for (const char* value : {"-1", "-0", "+1", " 1", "1 ", "1\n", "1x",
                                   "0x10", "1.0", "1e2", "9999999999999999999999999999"}) {
             reject({option, value}, "requires a nonnegative decimal integer");

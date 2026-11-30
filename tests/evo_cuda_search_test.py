@@ -149,6 +149,72 @@ def test_evaluate_sweep_parses_all_genomes(monkeypatch, tmp_path) -> None:
     assert parsed[evo.KernelGenome(8, 4)].tflops == 58.0
 
 
+def test_evaluate_sweep_repeated_collects_all_samples(monkeypatch, tmp_path) -> None:
+    report = {
+        "benchmarks": [
+            {
+                "name": "gemm_ampere_evo_swizzle (swept)",
+                "genome_swizzle": sw,
+                "genome_promote": pr,
+                "throughput": 50.0 + sw + repeat * 0.1,
+                "elapsed_ms": 0.2,
+                "max_abs_error": 0.0,
+                "passed": True,
+            }
+            for repeat in range(3)
+            for sw, pr in ((4, 4), (8, 4), (8, 8), (16, 4))
+        ]
+    }
+    captured: dict[str, object] = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps(report), encoding="utf-8")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(evo.subprocess, "run", fake_run)
+    parsed = evo.evaluate_sweep_repeated(Path("fake.exe"), tmp_path, _device(), repeats=3)
+    assert set(parsed) == set(evo.VALID_GENOMES)
+    assert all(len(samples) == 3 for samples in parsed.values())
+    assert len(parsed[evo.KernelGenome(8, 4)][0].tflops_samples) == 0
+    assert {round(sample.tflops, 1) for sample in parsed[evo.KernelGenome(8, 4)]} == {
+        58.0, 58.1, 58.2
+    }
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--evo-repeat") + 1] == "3"
+    assert "--only" not in cmd
+
+
+def test_evaluate_genome_repeated_uses_one_process(monkeypatch, tmp_path) -> None:
+    report = {
+        "benchmarks": [
+            {
+                "name": "gemm_ampere_evo_swizzle (tuned)",
+                "throughput": 70.0 + repeat * 0.1,
+                "elapsed_ms": 0.25,
+                "max_abs_error": 1e-4,
+                "passed": True,
+            }
+            for repeat in range(4)
+        ]
+    }
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        Path(cmd[cmd.index("--report") + 1]).write_text(json.dumps(report), encoding="utf-8")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(evo.subprocess, "run", fake_run)
+    samples = evo.evaluate_genome_repeated(
+        Path("fake.exe"), evo.KernelGenome(8, 4), tmp_path, _device(), repeats=4
+    )
+    assert len(calls) == 1
+    assert len(samples) == 4
+    assert samples[0].genome == evo.KernelGenome(8, 4)
+    assert calls[0][calls[0].index("--evo-repeat") + 1] == "4"
+
+
 def test_run_evolution_writes_per_device_summary(monkeypatch, tmp_path) -> None:
     devices = [_device(0, "RTX 3080"), _device(1, "RTX 5060 Ti")]
     monkeypatch.setattr(evo, "discover_devices", lambda exe_path, timeout=30.0: devices)
@@ -238,24 +304,29 @@ def test_exact_mode_writes_certificate(monkeypatch, tmp_path) -> None:
     devices = [_device(0, "RTX 3080")]
     monkeypatch.setattr(evo, "discover_devices", lambda exe_path, timeout=30.0: devices)
 
-    def fake_evaluate(exe_path, genome, work_dir, device, **kwargs):
-        return evo.EvalResult(
-            genome=genome,
-            tflops=50.0 + genome.swizzle_m,
-            elapsed_ms=0.2,
-            max_abs_error=0.0,
-            passed=True,
-            device_ordinal=device.ordinal,
-            device_name=device.name,
-            wall_ms=100.0,
-            returncode=0,
-        )
-
-    monkeypatch.setattr(evo, "evaluate_genome", fake_evaluate)
-
     def fake_sweep(exe_path, work_dir, device, **kwargs):
+        repeats = kwargs.get("repeats", 3)
         return {
-            genome: evo.EvalResult(
+            genome: [
+                evo.EvalResult(
+                    genome=genome,
+                    tflops=50.0 + genome.swizzle_m,
+                    elapsed_ms=0.2,
+                    max_abs_error=0.0,
+                    passed=True,
+                    device_ordinal=device.ordinal,
+                    device_name=device.name,
+                    wall_ms=25.0 / repeats,
+                    returncode=0,
+                )
+                for _ in range(repeats)
+            ]
+            for genome in evo.VALID_GENOMES
+        }
+
+    def fake_repeated(exe_path, genome, work_dir, device, **kwargs):
+        return [
+            evo.EvalResult(
                 genome=genome,
                 tflops=50.0 + genome.swizzle_m,
                 elapsed_ms=0.2,
@@ -263,13 +334,14 @@ def test_exact_mode_writes_certificate(monkeypatch, tmp_path) -> None:
                 passed=True,
                 device_ordinal=device.ordinal,
                 device_name=device.name,
-                wall_ms=25.0,
+                wall_ms=25.0 / kwargs.get("repeats", 5),
                 returncode=0,
             )
-            for genome in evo.VALID_GENOMES
-        }
+            for _ in range(kwargs.get("repeats", 5))
+        ]
 
-    monkeypatch.setattr(evo, "evaluate_sweep", fake_sweep)
+    monkeypatch.setattr(evo, "evaluate_sweep_repeated", fake_sweep)
+    monkeypatch.setattr(evo, "evaluate_genome_repeated", fake_repeated)
     summary = evo.run_evolution(
         Path("fake.exe"), tmp_path, 1, 6, workers=1, mode="exact", repeats=3
     )

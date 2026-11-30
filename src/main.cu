@@ -16,6 +16,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace rtx3080 {
@@ -809,11 +810,17 @@ KernelBenchmarkMetrics run_fp16acc_promoted_gemm_benchmark(bool verify_only, con
     return metrics;
 }
 
-KernelBenchmarkMetrics run_evo_swizzle_gemm_benchmark(
+// Repeated tuning samples differ only by genome; the inputs, cuBLAS reference
+// and device buffers are identical. Setup was measured at ~144 ms per sample
+// versus ~0.25 ms of kernel time, so sharing it removes the dominant cost while
+// keeping an independent timing and numerical check for every sample.
+std::vector<KernelBenchmarkMetrics> run_evo_swizzle_batch_benchmark(
     bool verify_only,
-    int swizzle_m,
-    int promote_tiles,
+    const std::vector<std::pair<int, int>>& genomes,
     const CudaStream& stream) {
+    if (genomes.empty()) {
+        return {};
+    }
     const int m = verify_only ? 512 : 2048;
     const int n = verify_only ? 512 : 2048;
     const int k = verify_only ? 512 : 2048;
@@ -822,7 +829,6 @@ KernelBenchmarkMetrics run_evo_swizzle_gemm_benchmark(
 
     std::mt19937 rng(42U);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
-
     std::vector<__half> h_a(static_cast<std::size_t>(m) * k);
     std::vector<__half> h_b(static_cast<std::size_t>(k) * n);
     for (auto& v : h_a) v = __float2half(dist(rng));
@@ -832,7 +838,6 @@ KernelBenchmarkMetrics run_evo_swizzle_gemm_benchmark(
     DeviceBuffer<__half> d_b(h_b.size());
     DeviceBuffer<float> d_c(static_cast<std::size_t>(m) * n);
     DeviceBuffer<float> d_c_ref(static_cast<std::size_t>(m) * n);
-
     d_a.copy_from_host(h_a.data(), h_a.size(), stream.get());
     d_b.copy_from_host(h_b.data(), h_b.size(), stream.get());
 
@@ -861,52 +866,64 @@ KernelBenchmarkMetrics run_evo_swizzle_gemm_benchmark(
         CUBLAS_COMPUTE_32F,
         CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
-    for (int i = 0; i < warmup_iters; ++i) {
-        launch_gemm_ampere_evo_swizzle(
-            d_a.data(), d_b.data(), d_c.data(), m, n, k, swizzle_m, promote_tiles, stream.get());
-    }
-    stream.synchronize();
-
-    CudaEvent start_ev;
-    CudaEvent stop_ev;
-    start_ev.record(stream.get());
-    for (int i = 0; i < bench_iters; ++i) {
-        launch_gemm_ampere_evo_swizzle(
-            d_a.data(), d_b.data(), d_c.data(), m, n, k, swizzle_m, promote_tiles, stream.get());
-    }
-    stop_ev.record(stream.get());
-    stop_ev.synchronize();
-
-    const double avg_ms = static_cast<double>(CudaEvent::elapsed_ms(start_ev, stop_ev)) / bench_iters;
-    const double flops = 2.0 * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k);
-    const double tflops = (flops / (avg_ms * 1e-3)) / 1e12;
-
-    std::vector<float> h_c(d_c.size());
     std::vector<float> h_ref(d_c_ref.size());
-    d_c.copy_to_host(h_c.data(), h_c.size(), stream.get());
     d_c_ref.copy_to_host(h_ref.data(), h_ref.size(), stream.get());
     stream.synchronize();
 
-    double max_abs = 0.0;
-    double max_rel = 0.0;
-    for (std::size_t i = 0; i < h_c.size(); ++i) {
-        const double diff = std::fabs(static_cast<double>(h_c[i]) - static_cast<double>(h_ref[i]));
-        const double denom = std::max(1.0, std::fabs(static_cast<double>(h_ref[i])));
-        max_abs = std::max(max_abs, diff);
-        max_rel = std::max(max_rel, diff / denom);
-    }
+    std::vector<float> h_c(d_c.size());
+    std::vector<KernelBenchmarkMetrics> results;
+    results.reserve(genomes.size());
+    for (const auto& genome : genomes) {
+        const int swizzle_m = genome.first;
+        const int promote_tiles = genome.second;
+        for (int i = 0; i < warmup_iters; ++i) {
+            launch_gemm_ampere_evo_swizzle(
+                d_a.data(), d_b.data(), d_c.data(), m, n, k, swizzle_m, promote_tiles,
+                stream.get());
+        }
+        stream.synchronize();
 
-    KernelBenchmarkMetrics metrics{};
-    metrics.name = "gemm_ampere_evo_swizzle (128x128x32 L2-Swizzle + 4x2 Outer-Product 2x TC)";
-    metrics.elapsed_ms = avg_ms;
-    metrics.throughput_primary = tflops;
-    metrics.primary_unit = "TFLOPS";
-    metrics.max_abs_error = max_abs;
-    metrics.max_rel_error = max_rel;
-    metrics.passed = (max_abs < 5e-2) && (max_rel < 2e-2);
-    metrics.genome_swizzle = swizzle_m;
-    metrics.genome_promote = promote_tiles;
-    return metrics;
+        CudaEvent start_ev;
+        CudaEvent stop_ev;
+        start_ev.record(stream.get());
+        for (int i = 0; i < bench_iters; ++i) {
+            launch_gemm_ampere_evo_swizzle(
+                d_a.data(), d_b.data(), d_c.data(), m, n, k, swizzle_m, promote_tiles,
+                stream.get());
+        }
+        stop_ev.record(stream.get());
+        stop_ev.synchronize();
+
+        const double avg_ms =
+            static_cast<double>(CudaEvent::elapsed_ms(start_ev, stop_ev)) / bench_iters;
+        const double flops = 2.0 * static_cast<double>(m) * static_cast<double>(n) *
+                             static_cast<double>(k);
+        const double tflops = (flops / (avg_ms * 1e-3)) / 1e12;
+
+        d_c.copy_to_host(h_c.data(), h_c.size(), stream.get());
+        stream.synchronize();
+        double max_abs = 0.0;
+        double max_rel = 0.0;
+        for (std::size_t i = 0; i < h_c.size(); ++i) {
+            const double diff = std::fabs(static_cast<double>(h_c[i]) - static_cast<double>(h_ref[i]));
+            const double denom = std::max(1.0, std::fabs(static_cast<double>(h_ref[i])));
+            max_abs = std::max(max_abs, diff);
+            max_rel = std::max(max_rel, diff / denom);
+        }
+
+        KernelBenchmarkMetrics metrics{};
+        metrics.name = "gemm_ampere_evo_swizzle (128x128x32 L2-Swizzle + 4x2 Outer-Product 2x TC)";
+        metrics.elapsed_ms = avg_ms;
+        metrics.throughput_primary = tflops;
+        metrics.primary_unit = "TFLOPS";
+        metrics.max_abs_error = max_abs;
+        metrics.max_rel_error = max_rel;
+        metrics.passed = (max_abs < 5e-2) && (max_rel < 2e-2);
+        metrics.genome_swizzle = swizzle_m;
+        metrics.genome_promote = promote_tiles;
+        results.push_back(metrics);
+    }
+    return results;
 }
 
 KernelBenchmarkMetrics run_evo_v2_gemm_benchmark(
@@ -1820,20 +1837,34 @@ int main(int argc, char** argv) {
             results.push_back(rtx3080::run_fp16acc_promoted_gemm_benchmark(verify_only, stream));
         }
         if (options.evo_sweep) {
-            // One CUDA process measures the whole dispatch space; the tuner then
-            // needs two process starts per repeat instead of eight.
-            for (const int sw : {4, 8, 16}) {
-                for (const int pr : {4, 8}) {
-                    if (pr == 8 && sw != 8) {
-                        continue;  // dispatcher would silently substitute another genome
+            // One process and one shared setup cover the whole dispatch space and
+            // all N repeats; each sample still gets its own timing and error check.
+            std::vector<std::pair<int, int>> genomes;
+            genomes.reserve(static_cast<std::size_t>(options.evo_repeat) * 4U);
+            for (int rep = 0; rep < options.evo_repeat; ++rep) {
+                for (const int sw : {4, 8, 16}) {
+                    for (const int pr : {4, 8}) {
+                        if (pr == 8 && sw != 8) {
+                            continue;  // dispatcher would silently substitute another genome
+                        }
+                        genomes.emplace_back(sw, pr);
                     }
-                    results.push_back(
-                        rtx3080::run_evo_swizzle_gemm_benchmark(verify_only, sw, pr, stream)
-                    );
                 }
             }
+            auto measured = rtx3080::run_evo_swizzle_batch_benchmark(
+                verify_only, genomes, stream);
+            for (auto& metrics : measured) {
+                results.push_back(std::move(metrics));
+            }
         } else if (selected("evo_swizzle")) {
-            results.push_back(rtx3080::run_evo_swizzle_gemm_benchmark(verify_only, evo_swizzle, evo_promote, stream));
+            const std::vector<std::pair<int, int>> genomes(
+                static_cast<std::size_t>(options.evo_repeat),
+                std::make_pair(evo_swizzle, evo_promote));
+            auto measured = rtx3080::run_evo_swizzle_batch_benchmark(
+                verify_only, genomes, stream);
+            for (auto& metrics : measured) {
+                results.push_back(std::move(metrics));
+            }
         }
         if (selected("evo_v2")) {
             results.push_back(rtx3080::run_evo_v2_gemm_benchmark(verify_only, -1, stream));

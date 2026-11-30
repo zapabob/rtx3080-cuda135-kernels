@@ -24,6 +24,10 @@ struct CliOptions {
     // Run all four dispatched evo genomes in one process, avoiding four CUDA
     // context startups per population sample.
     bool evo_sweep{false};
+    // Repeat the selected evo benchmark(s) inside the same CUDA process. Each
+    // repeat produces its own report entry, so the tuner can collect N samples
+    // without paying N context startups.
+    int evo_repeat{1};
     // Run only the Tensor Core FP32-accumulate rate probe and write a small report.
     bool probe_only{false};
     // Compatibility selectors from the dual-GPU Windows line.
@@ -31,6 +35,9 @@ struct CliOptions {
     bool list_kernels{false};
     std::string selected_kernel;
 };
+
+/// Upper bound for in-process repeats; prevents an accidental runaway benchmark.
+inline constexpr int kMaxEvoRepeat = 64;
 
 inline constexpr const char* kCliUsage =
     "Usage: rtx3080_kernel_suite [options]\n"
@@ -44,6 +51,7 @@ inline constexpr const char* kCliUsage =
     "  --evo-promote N        Evo promotion interval: 4 or 8 (default: 4).\n"
     "  --only NAME            Run one benchmark only (fast tuner path).\n"
     "  --evo-sweep            Run all four evo genomes in one process.\n"
+    "  --evo-repeat N         Repeat the evo benchmark(s) N times in one process (1..64).\n"
     "  --probe-only           Run the Tensor Core rate probe only (requires --report).\n"
     "  --device-pci ADDRESS   Select a CUDA device by PCI bus ID.\n"
     "  --list-kernels         List runnable kernel names and exit.\n"
@@ -138,6 +146,7 @@ inline CliOptions parse_cli_options(int argc, const char* const* argv) {
     bool promote_seen = false;
     bool only_seen = false;
     bool sweep_seen = false;
+    bool repeat_seen = false;
     bool probe_seen = false;
     bool pci_seen = false;
     bool list_kernels_seen = false;
@@ -172,6 +181,10 @@ inline CliOptions parse_cli_options(int argc, const char* const* argv) {
         } else if (arg == "--evo-sweep") {
             cli_detail::mark_once(sweep_seen, arg);
             options.evo_sweep = true;
+        } else if (arg == "--evo-repeat") {
+            cli_detail::mark_once(repeat_seen, arg);
+            options.evo_repeat = cli_detail::nonnegative_integer(
+                cli_detail::take_value(i, argc, argv, arg), arg);
         } else if (arg == "--probe-only") {
             cli_detail::mark_once(probe_seen, arg);
             options.probe_only = true;
@@ -206,9 +219,19 @@ inline CliOptions parse_cli_options(int argc, const char* const* argv) {
     if (options.evo_promote == 8 && options.evo_swizzle != 8) {
         throw std::invalid_argument("--evo-promote 8 requires --evo-swizzle 8");
     }
+    if (options.evo_repeat < 1 || options.evo_repeat > kMaxEvoRepeat) {
+        throw std::invalid_argument("--evo-repeat must be between 1 and 64");
+    }
+    const bool repeats_evo_benchmark =
+        options.evo_sweep || options.only_benchmark == "evo_swizzle" ||
+        kernel_name_to_only(options.selected_kernel) == "evo_swizzle";
+    if (options.evo_repeat > 1 && !repeats_evo_benchmark) {
+        throw std::invalid_argument(
+            "--evo-repeat requires --evo-sweep or --only/--kernel evo_swizzle");
+    }
     if (options.list_devices &&
         (verify_seen || device_seen || report_seen || swizzle_seen || promote_seen || only_seen ||
-         sweep_seen || probe_seen || pci_seen || list_kernels_seen || kernel_seen)) {
+         sweep_seen || repeat_seen || probe_seen || pci_seen || list_kernels_seen || kernel_seen)) {
         throw std::invalid_argument("--list-devices cannot be combined with benchmark options");
     }
     if (!options.selected_kernel.empty() &&
@@ -218,8 +241,10 @@ inline CliOptions parse_cli_options(int argc, const char* const* argv) {
     if (options.probe_only && options.report_path.empty()) {
         throw std::invalid_argument("--probe-only requires --report PATH");
     }
-    if (options.probe_only && (!options.only_benchmark.empty() || options.evo_sweep)) {
-        throw std::invalid_argument("--probe-only cannot be combined with --only or --evo-sweep");
+    if (options.probe_only &&
+        (!options.only_benchmark.empty() || options.evo_sweep || repeat_seen)) {
+        throw std::invalid_argument(
+            "--probe-only cannot be combined with --only, --evo-sweep or --evo-repeat");
     }
     return options;
 }

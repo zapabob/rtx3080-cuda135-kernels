@@ -314,19 +314,145 @@ def evaluate_genome(
     )
 
 
-def evaluate_sweep(
+def _benchmark_result(
+    bench: dict[str, object],
+    genome: KernelGenome,
+    device: GpuDevice,
+    wall_ms: float,
+    returncode: int,
+) -> EvalResult:
+    """Convert one report entry into a measurement of `genome`."""
+    return EvalResult(
+        genome=genome,
+        tflops=float(bench["throughput"]),
+        elapsed_ms=float(bench["elapsed_ms"]),
+        max_abs_error=float(bench["max_abs_error"]),
+        passed=bool(bench["passed"]),
+        device_ordinal=device.ordinal,
+        device_name=device.name,
+        wall_ms=wall_ms,
+        returncode=returncode,
+    )
+
+
+def _failed_result(
+    genome: KernelGenome, device: GpuDevice, wall_ms: float, returncode: int
+) -> EvalResult:
+    """A single failed sample, used when a process produced no usable report."""
+    return EvalResult(
+        genome=genome,
+        tflops=0.0,
+        elapsed_ms=1e9,
+        max_abs_error=1e9,
+        passed=False,
+        device_ordinal=device.ordinal,
+        device_name=device.name,
+        wall_ms=wall_ms,
+        returncode=returncode,
+    )
+
+
+def evaluate_genome_repeated(
+    exe_path: Path,
+    genome: KernelGenome,
+    work_dir: Path,
+    device: GpuDevice,
+    *,
+    only_benchmark: str | None = "evo_swizzle",
+    repeats: int = 1,
+    timeout: float = 120.0,
+) -> list[EvalResult]:
+    """Measure one genome N times inside a single CUDA process.
+
+    The suite writes one report entry per repeat when `--evo-repeat N` is used, so
+    N samples cost one context startup instead of N. This is the verification path
+    for exact mode; `evaluate_genome` remains the single-sample API.
+    """
+    if repeats < 1:
+        raise ValueError("repeats must be positive")
+    report_path = work_dir / (
+        f"evo_repeat_d{device.visible_id}_s{genome.swizzle_m}_p{genome.promote_tiles}.json"
+    )
+    report_path.unlink(missing_ok=True)
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = str(device.visible_id)
+    cmd = [
+        str(exe_path),
+        "--device",
+        "0",
+        "--evo-swizzle",
+        str(genome.swizzle_m),
+        "--evo-promote",
+        str(genome.promote_tiles),
+        "--report",
+        str(report_path),
+    ]
+    if repeats > 1:
+        cmd.extend(["--evo-repeat", str(repeats)])
+    if only_benchmark:
+        cmd.extend(["--only", only_benchmark])
+
+    started = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, env=env, timeout=timeout
+        )
+        returncode = proc.returncode
+    except subprocess.TimeoutExpired:
+        LOGGER.warning("Repeated genome %s timed out on %s", genome, device.name)
+        returncode = -124
+    wall_ms = (time.perf_counter() - started) * 1000.0
+
+    if not report_path.exists():
+        LOGGER.warning("Repeated genome %s produced no report on %s", genome, device.name)
+        return [_failed_result(genome, device, wall_ms, returncode)]
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        LOGGER.warning("Repeated genome %s report unreadable on %s: %s", genome, device.name, exc)
+        return [_failed_result(genome, device, wall_ms, returncode)]
+
+    benchmarks = data.get("benchmarks", [])
+    matched = [
+        bench
+        for bench in benchmarks
+        if "gemm_ampere_evo_swizzle" in str(bench.get("name", ""))
+    ]
+    if not matched and only_benchmark and len(benchmarks) == 1:
+        matched = benchmarks
+    if not matched:
+        LOGGER.warning("Repeated genome %s report lacks the evo benchmark on %s", genome, device.name)
+        return [_failed_result(genome, device, wall_ms, returncode)]
+    per_sample_wall = wall_ms / len(matched)
+    return [
+        _benchmark_result(bench, genome, device, per_sample_wall, returncode)
+        for bench in matched
+    ]
+
+
+def evaluate_sweep_repeated(
     exe_path: Path,
     work_dir: Path,
     device: GpuDevice,
     *,
+    repeats: int = 1,
     timeout: float = 120.0,
-) -> dict[KernelGenome, EvalResult]:
-    """Measure every dispatched genome on one GPU in a single CUDA process."""
-    report_path = work_dir / f"evo_sweep_d{device.visible_id}.json"
+) -> dict[KernelGenome, list[EvalResult]]:
+    """Measure every dispatched genome N times on one GPU in a single process.
+
+    `--evo-repeat N` makes the suite emit N report entries per genome. Grouping
+    them here keeps one CUDA context startup for all N samples.
+    """
+    if repeats < 1:
+        raise ValueError("repeats must be positive")
+    report_path = work_dir / f"evo_sweep_repeat_d{device.visible_id}.json"
     report_path.unlink(missing_ok=True)
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = str(device.visible_id)
-    cmd = [str(exe_path), "--device", "0", "--evo-sweep", "--report", str(report_path)]
+    cmd = [str(exe_path), "--device", "0", "--evo-sweep"]
+    if repeats > 1:
+        cmd.extend(["--evo-repeat", str(repeats)])
+    cmd.extend(["--report", str(report_path)])
 
     started = time.perf_counter()
     try:
@@ -352,7 +478,8 @@ def evaluate_sweep(
         LOGGER.warning("Sweep report unreadable on %s: %s", device.name, exc)
         return {}
 
-    results: dict[KernelGenome, EvalResult] = {}
+    by_genome: dict[KernelGenome, list[dict[str, object]]] = {}
+    sample_count = 0
     for bench in data.get("benchmarks", []):
         if "gemm_ampere_evo_swizzle" not in str(bench.get("name", "")):
             continue
@@ -362,22 +489,43 @@ def evaluate_sweep(
         )
         if genome not in VALID_GENOMES:
             continue
-        results[genome] = EvalResult(
-            genome=genome,
-            tflops=float(bench["throughput"]),
-            elapsed_ms=float(bench["elapsed_ms"]),
-            max_abs_error=float(bench["max_abs_error"]),
-            passed=bool(bench["passed"]),
-            device_ordinal=device.ordinal,
-            device_name=device.name,
-            wall_ms=wall_ms / max(1, len(VALID_GENOMES)),
-            returncode=returncode,
-        )
-    if len(results) != len(VALID_GENOMES):
+        by_genome.setdefault(genome, []).append(bench)
+        sample_count += 1
+    if sample_count == 0:
         LOGGER.warning(
-            "Sweep on %s returned %d/%d genomes", device.name, len(results), len(VALID_GENOMES)
+            "Sweep on %s contained no known evo genome entries (stale executable?)",
+            device.name,
         )
-    return results
+        return {}
+    if len(by_genome) != len(VALID_GENOMES):
+        LOGGER.warning(
+            "Sweep on %s returned %d/%d genomes",
+            device.name,
+            len(by_genome),
+            len(VALID_GENOMES),
+        )
+    per_sample_wall = wall_ms / sample_count
+    return {
+        genome: [
+            _benchmark_result(bench, genome, device, per_sample_wall, returncode)
+            for bench in benches
+        ]
+        for genome, benches in by_genome.items()
+    }
+
+
+def evaluate_sweep(
+    exe_path: Path,
+    work_dir: Path,
+    device: GpuDevice,
+    *,
+    timeout: float = 120.0,
+) -> dict[KernelGenome, EvalResult]:
+    """Single-sample sweep API kept for the A/B studies and older callers."""
+    grouped = evaluate_sweep_repeated(
+        exe_path, work_dir, device, repeats=1, timeout=timeout
+    )
+    return {genome: samples[0] for genome, samples in grouped.items() if samples}
 
 
 def _schedule_slots(
@@ -599,27 +747,31 @@ def run_evolution(
         grouped: dict[tuple[KernelGenome, int], list[EvalResult]] = {}
         if mode == "exact":
             LOGGER.info(
-                "Generation 1: %d sweeps x %d GPUs (one process per GPU per sweep)",
-                repeats,
+                "Generation 1: 1 in-process sweep per GPU x %d GPUs (%d samples/genome each)",
                 len(devices),
+                repeats,
             )
-            for repeat in range(repeats):
-                with ThreadPoolExecutor(max_workers=worker_count) as pool:
-                    futures = {
-                        pool.submit(
-                            evaluate_sweep, exe_path, work_dir, device, timeout=timeout
-                        ): device
-                        for device in devices
-                    }
-                    for future in as_completed(futures):
-                        device = futures[future]
-                        try:
-                            parsed = future.result()
-                        except Exception as exc:  # one sweep failure must not kill the search
-                            LOGGER.error("Sweep failed on %s: %s", device.name, exc)
-                            continue
-                        for genome, result in parsed.items():
-                            grouped.setdefault((genome, device.ordinal), []).append(result)
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                futures = {
+                    pool.submit(
+                        evaluate_sweep_repeated,
+                        exe_path,
+                        work_dir,
+                        device,
+                        repeats=repeats,
+                        timeout=timeout,
+                    ): device
+                    for device in devices
+                }
+                for future in as_completed(futures):
+                    device = futures[future]
+                    try:
+                        parsed = future.result()
+                    except Exception as exc:  # one sweep failure must not kill the search
+                        LOGGER.error("Sweep failed on %s: %s", device.name, exc)
+                        continue
+                    for genome, samples in parsed.items():
+                        grouped.setdefault((genome, device.ordinal), []).extend(samples)
         else:
             tasks = [task for task in pending for _ in range(repeats)]
             LOGGER.info(
@@ -724,13 +876,13 @@ def run_evolution(
             winner = select_best(device_results)
             if winner is None:
                 continue
-            verification_samples = evaluate_batch(
+            verification_samples = evaluate_genome_repeated(
                 exe_path,
+                winner.genome,
                 work_dir,
-                [(winner.genome, device)] * verification_repeats,
-                [device],
-                1,
+                device,
                 only_benchmark=only_benchmark,
+                repeats=verification_repeats,
                 timeout=timeout,
             )
             verified = merge_repeats(verification_samples)

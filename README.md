@@ -85,14 +85,17 @@ uv run python .\scripts\evo_cuda_search.py --exe .\build-cuda135-multigpu\rtx308
 # 検索空間を全通り網羅し、中央値+MADで選択して証明書を残す
 uv run python .\scripts\evo_cuda_search.py --mode exact --repeats 5 --workers 2
 
+# カーネル側でリピートをまとめる場合（--mode exact は内部で自動使用）
+.\build-cuda135-multigpu\rtx3080_kernel_suite.exe --evo-sweep --evo-repeat 5 --report sweep5.json
+
 # 特定GPUだけ／旧方式の全ベンチマーク評価
 uv run python .\scripts\evo_cuda_search.py --gpus 0 --workers 1
 uv run python .\scripts\evo_cuda_search.py --only "" --workers 1
 ```
 
-結果は `evo_search_summary.json` に `per_device_best`、各評価の wall time、`speedup_vs_sequential` として保存されます。`--mode exact` は `--evo-sweep` を使って4 genome を1プロセスで測定し（CUDA コンテキスト起動を4→1に削減）、`exact_optimality_certificate.json` に全候補のサンプル・MAD・勝者の再検証結果を残します。RH真・P=NP真は設計上の作業仮定であり、証明を主張するものではありません（[ADR](./_docs/ADR-2026-11-30-exact-evolutionary-search.md) 参照）。
+結果は `evo_search_summary.json` に `per_device_best`、各評価の wall time、`speedup_vs_sequential` として保存されます。`--mode exact` は `--evo-sweep` で4 genome を、さらに `--evo-repeat N` でその N 回分を1プロセスにまとめます。CUDA コンテキスト起動はGPU1台あたり探索1回＋勝者再検証1回のみで、`--repeats` を増やしても起動回数は増えません。入力生成・参照 GEMM・デバイスバッファもリピート間で共有し、各サンプルの計測と誤差判定は個別に行います。`exact_optimality_certificate.json` に全候補のサンプル・MAD・勝者の再検証結果を残します。RH真・P=NP真は設計上の作業仮定であり、証明を主張するものではありません（[ADR](./_docs/ADR-2026-11-30-exact-evolutionary-search.md) 参照）。
 
-カーネルスイート側の CLI は `--device` / `--list-devices` / `--only` / `--evo-sweep` / `--probe-only` に加え、旧デュアルGPU版との互換として `--device-pci ADDRESS` / `--list-kernels` / `--kernel NAME` も受け付けます。`--kernel NAME` は内部で対応する `--only` トークンへ変換されます。
+カーネルスイート側の CLI は `--device` / `--list-devices` / `--only` / `--evo-sweep` / `--evo-repeat N` / `--probe-only` に加え、旧デュアルGPU版との互換として `--device-pci ADDRESS` / `--list-kernels` / `--kernel NAME` も受け付けます。`--evo-repeat` は `--evo-sweep` または `--only/--kernel evo_swizzle` と併用し、1〜64 の範囲で指定します。`--kernel NAME` は内部で対応する `--only` トークンへ変換されます。
 
 GPUドライバ設定のスナップショットと適用・復元は次のスクリプトで行います。変更前に `_docs/gpu-tuning-baseline.json` を必ず書き出し、`-Restore` で元に戻せます。
 
