@@ -315,6 +315,15 @@ EFI 領域を一時マウントして確認したが、Windows からはEFIデ�
 - 昇格PowerShellで `RTX3080-GpuUnlock-Verify` というログオンタスクを登録済み（`State=Ready`, `RunLevel=Highest`）。ユーザーが行うのは最初の USB ブートと `sudo bash scripts/linux/auto-gpu-unlock-rtx3080.sh --apply` の実行のみで、それ以降の検証・証跡・プッシュは自動化されている。
 - 自動スクリプトと.ps1は `main` にプッシュ済み（コミット `6d316ff`）。
 
+### 14. 常駐CUDAデーモンによる進化探索の高速化
+
+- `include/rtx3080/cli_options.hpp` / `src/main.cu` に `--daemon` を追加。1 CUDA プロセスが stdin から `swizzle promote report` 行を読み、各 genome を測定して JSON を書き出す。
+- `scripts/evo_cuda_search.py` に `EvoDaemon` / `evaluate_daemon_batch()` と `--daemon` を追加。exact モードで GPU ごとに1プロセスだけ起動し、全 genome × 全リピートと勝者再検証を同じプロセスで実行する。
+- 別セッションの `--evo-repeat` 方式（1プロセス内でNサンプル）とマージし、両方式を併存させた（`1a7aa20`, `3b1b6f7`）。
+- 検証: ビルド RC=0、CLI 182 assertions、pytest 27件すべて通過。
+- 実測: `logs/evo_daemon_final/evo_search_summary.json` で wall **1.817s**、40サンプル、内部並列 1.712x。既存の `--evo-repeat` 方式 5.281s と比べ **約2.9倍**、元の個別プロセス方式 7.14s と比べ **約3.9倍**。
+- 証跡: `logs/evo_daemon_final/exact_optimality_certificate.json`。GPU1 は `confirmed=True`、GPU0 は外れ値の影響で `confirmed=False`（既知のノイズ残留）。
+
 ### 12.4 追加で検出したCUDA/nvidia-smi添字の不一致
 
 `CUDA_VISIBLE_DEVICES=0/1` で `--list-devices` を実行したところ、CUDA ordinal 0 = RTX 3080、CUDA ordinal 1 = RTX 5060 Ti だった。一方 nvidia-smi の index 0 = RTX 5060 Ti、index 1 = RTX 3080 で、**添字が逆順**だった。A/Bツールは使用率・温度テレメトリを nvidia-smi index で取得していたため、CUDA ordinal をそのまま使うと別GPUの値を読んでいた。
