@@ -39,6 +39,16 @@ cd rtx3080-cuda135-kernels
 2. **K-Chunk FP32 昇格 (Promotion)**: 128 要素 (4 K-タイル) ごとに FP16 部分和を **FP32 マスターアキュムレータへ昇格加算**し、FP16 アキュムレータをリセットすることでオーバーフローと精度ドリフトを防止
 3. **結果**: ドライバ改変・VBIOS 変更・Secure Boot 無効化なしで、Windows 上の RTX 3080 でも FP32 累積制限をカーネル設計で回避可能
 
+## Windows での適合性診断とソフトウェア等価パス
+
+`scripts/gpu_unlock_readiness.py` で、対象 GPU が `gpu-unlock` のサポート対象かどうかを_PCI デバイス ID_から判定し、現在の Tensor Core FP32 累積レートと、Windows で利用できるソフトウェア等価パスの倍率を実測できます。
+
+```powershell
+uv run python .\scripts\gpu_unlock_readiness.py --exe .\build-cuda135-multigpu\rtx3080_kernel_suite.exe --repeats 7
+```
+
+RTX 3080 (`0x2216`) は `third_party/gpu-unlock/kernel/gpu_unlock/recipes.c` の `GA102(0x2216)` に一致し、ハードウェアはサポート対象です。ただしカーネルモジュールは Windows / WSL では適用できません。実際のハードウェアアンロックには Linux ブートが必要です。Windows では FP16 累積 ＋ 周期的な FP32 昇格を行う `gemm_ampere_evo_swizzle` により、実測で FP32 累積比 1.69 倍のスループットを得られます。
+
 ## 注意事項
 - **`gpu-unlock` は Linux 専用**です（Windows では動作しません）。Windows 環境でも本スイートの `tensorcore_rate_probe` 自体は動作し、現在の制限状態を診断できます。
 - **RTX 50xx (Blackwell)** は `gpu-unlock` の対象外です（RTX 20 / 30 / 40 世代が対象）。

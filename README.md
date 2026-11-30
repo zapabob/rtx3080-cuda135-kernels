@@ -4,6 +4,26 @@
 
 ![RTX 3080 x CUDA 13.5 Benchmark Summary](docs/rtx3080_cuda135_twitter_card.png)
 
+## Windows / PowerShell から使う
+
+ZIP は「すべて展開」した後、`Start-GpuWorkstation.cmd` をダブルクリックするとメニューが開きます。終了後も画面を残すため、起動エラーを確認できます。
+
+```powershell
+# 設定・診断・ビルド・GPU 別検証・ローカル LLM 起動のメニュー
+.\Start-GpuWorkstation.ps1
+
+# 直接実行する場合
+.\Start-GpuWorkstation.ps1 -Action Configure
+.\Start-GpuWorkstation.ps1 -Action Doctor
+.\Start-GpuWorkstation.ps1 -Action Build
+.\Start-GpuWorkstation.ps1 -Action Verify -Gpu 'RTX 3080'
+.\Start-GpuWorkstation.ps1 -Action Llm -Profile Single -DryRun
+```
+
+**[Windows 日常運用ガイド](docs/WINDOWS_DAILY_USE.md)** — PowerShell 5.1 / 7 用。GPU を UUID で選択し、`Single` / `Dual` / `VRChat` の設定で既存の CUDA 版 `llama-server` を起動できます。`-DryRun` で対象 GPU とコマンドを事前確認できます。ローカル設定・ログ・レポートは Git 対象外です。
+
+このランチャーは LLM プロセスの GPU 割り当てと本スイートの検証を支援します。**既存 LLM の内部カーネル置換や VRChat の描画高速化は行いません。** カーネル統合と実機での速度・精度検証は別途必要です。
+
 NVIDIA **GeForce RTX 3080 (`sm_86`)** を **CUDA Toolkit 13.5** でカーネル最適化レベルまで引き上げ、さらに **Blackwell (`sm_120a`) NVFP4 / 5th-Gen Tensor Core** および **サーバー向け Tesla T4 (`sm_75`) / Tesla V100 (`sm_70`, CUDA 12.8)** との互換性まで統合した C++20 / CUDA 20 カーネルスイートです。
 
 ## マルチ GPU・サーバー機サポートマトリクス
@@ -30,6 +50,7 @@ NVIDIA **GeForce RTX 3080 (`sm_86`)** を **CUDA Toolkit 13.5** でカーネル�
 | `src/tensorcore_compat_nvfp4.cu` | Ampere `sm_86` / Turing `sm_75` ↔ Blackwell `sm_120a` NVFP4 互換 Tensor Core GEMM（単一チェックポイント＆単一 API） |
 | `src/tensorcore_rate_probe.cu` | FP16/BF16/TF32 (FP32累積) Tensor Core 飽和プローブ（`gpu-unlock` 適用前後の 0.5×→1.0× 解放状態を自動判定） |
 | `third_party/gpu-unlock` | [`zapabob/gpu-unlock`](https://github.com/zapabob/gpu-unlock) サブモジュール（Linux 専用 DKMS / GPL-2.0-only。GeForce RTX 20/30/40 の FP32 累積 Tensor Core 2× 解放） |
+| `scripts/gpu_unlock_readiness.py` | RTX 3080 のPCI IDがgpu-unlock対応か判定し、Windowsのソフトウェア等価フルレート経路の倍率を実測 |
 
 詳細は [docs/GPU_UNLOCK_INTEGRATION.md](docs/GPU_UNLOCK_INTEGRATION.md) および [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
 
@@ -51,6 +72,61 @@ cmake --build build-v100 --parallel 12
 
 # 4. 実測 JSON から Twitter (X) 向け 16:9 画像を再生成
 uv run --with matplotlib .\scripts\generate_twitter_card.py
+```
+
+## 進化チューナー（マルチGPU並列・CUDA 13.5）
+
+`scripts/evo_cuda_search.py` は可視GPUすべてに1プロセスずつ割り当て、`--only evo_swizzle` で対象カーネルだけを測定します。RTX 3080 (`sm_86`) と RTX 5060 Ti (`sm_120`) は別アーキテクチャなので、最適 genome はGPUごとに保存されます。
+
+```powershell
+# 全GPUを並列に使う（推奨）
+uv run python .\scripts\evo_cuda_search.py --exe .\build-cuda135-multigpu\rtx3080_kernel_suite.exe
+
+# 検索空間を全通り網羅し、中央値+MADで選択して証明書を残す
+uv run python .\scripts\evo_cuda_search.py --mode exact --repeats 5 --workers 2
+
+# 特定GPUだけ／旧方式の全ベンチマーク評価
+uv run python .\scripts\evo_cuda_search.py --gpus 0 --workers 1
+uv run python .\scripts\evo_cuda_search.py --only "" --workers 1
+```
+
+結果は `evo_search_summary.json` に `per_device_best`、各評価の wall time、`speedup_vs_sequential` として保存されます。`--mode exact` は `--evo-sweep` を使って4 genome を1プロセスで測定し（CUDA コンテキスト起動を4→1に削減）、`exact_optimality_certificate.json` に全候補のサンプル・MAD・勝者の再検証結果を残します。RH真・P=NP真は設計上の作業仮定であり、証明を主張するものではありません（[ADR](./_docs/ADR-2026-11-30-exact-evolutionary-search.md) 参照）。
+
+GPUドライバ設定のスナップショットと適用・復元は次のスクリプトで行います。変更前に `_docs/gpu-tuning-baseline.json` を必ず書き出し、`-Restore` で元に戻せます。
+
+```powershell
+# 通常適用（非管理者では電力上限変更は unsupported となる）
+.\scripts\optimize-gpu-multigpu.ps1 -Apply -AllowActiveProcesses
+
+# UAC昇格して RTX 3080 を 350W に設定（プロンプトを承認してください）
+Start-Process powershell.exe -Verb RunAs -ArgumentList @(
+  '-NoProfile','-ExecutionPolicy','Bypass',
+  '-File',(Resolve-Path .\scripts\optimize-gpu-multigpu.ps1).Path,
+  '-Apply','-AllowActiveProcesses','-TargetPowerWatts','350'
+) -Wait
+
+.\scripts\optimize-gpu-multigpu.ps1 -Restore
+```
+
+## A/B 性能測定（揺れと電力制限の検証）
+
+`scripts/ab_performance_study.py` は、 genome 間の差が測定ノイズかどうかと、350W の効果が温度・負荷依存かどうかを統計的に判定します。nvidia-smi の温度・クロック・消費電力・使用率を同時サンプリングし、使用率が閾値を超えたサンプルは除外します。
+
+```powershell
+# genome の交互反復測定（外れ値・外負荷を除外、中央値と paired bootstrap/sign test）
+uv run python .\scripts\ab_performance_study.py --study genome --repeats 16 --max-util 85
+
+# 320W / 350W の ABBA 比較（UAC昇格が必要。終了時に初期電力へ戻す）
+$repo = (Resolve-Path .).Path
+$script = Join-Path $repo 'scripts\ab_performance_study.py'
+$cmd = "Set-Location '$repo'; uv run python '$script' --study power --gpus 0 --levels 320,350 --blocks 8 --sweeps-per-block 2 --smi-map 1,0 --work-dir logs\ab_power"
+Start-Process powershell.exe -Verb RunAs -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-Command',$cmd) -Wait -PassThru
+```
+
+レポートは `logs/ab_power/ab_power_report.json` 等に保存されます。外部負荷で汚染されたサンプルは事後的に除外して再解析できます。
+
+```powershell
+uv run python .\scripts\analyze_power_report.py logs\ab_power\ab_power_report.json --device 0 --min-ratio 0.8
 ```
 
 ## License

@@ -59,12 +59,20 @@ if(RTX3080_USE_FAST_MATH)
     list(APPEND RTX3080_CUDA_FLAGS --use_fast_math)
 endif()
 
+set(RTX3080_PTX_HOST_FLAGS)
 if(MSVC)
     set(RTX3080_HOST_WARN_FLAGS /W4 /WX /permissive- /utf-8)
     list(APPEND RTX3080_CUDA_FLAGS -Xcompiler=/W4,/utf-8,/permissive-)
+    list(APPEND RTX3080_PTX_HOST_FLAGS -Xcompiler=/utf-8)
 else()
     set(RTX3080_HOST_WARN_FLAGS -Wall -Wextra -Wpedantic -Werror)
     list(APPEND RTX3080_CUDA_FLAGS -Xcompiler=-Wall,-Wextra)
+endif()
+
+# Custom PTX commands must use the same explicitly selected host compiler as
+# normal CUDA targets, while preserving nvcc's default when none was selected.
+if(CMAKE_CUDA_HOST_COMPILER)
+    list(APPEND RTX3080_PTX_HOST_FLAGS -ccbin "${CMAKE_CUDA_HOST_COMPILER}")
 endif()
 
 add_library(rtx3080_kernels STATIC
@@ -149,9 +157,9 @@ foreach(KERNEL_SRC
             -std=c++20
             -O3
             --expt-relaxed-constexpr
-            -Xcompiler=/utf-8
+            ${RTX3080_PTX_HOST_FLAGS}
             -arch=sm_86
-            -I"${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
             -o "${SM86_PTX_DIR}/${KERNEL_SRC}.sm_86.ptx"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/${KERNEL_SRC}.cu"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/${KERNEL_SRC}.cu"
@@ -163,28 +171,31 @@ foreach(KERNEL_SRC
     list(APPEND SM86_PTX_OUTPUTS "${SM86_PTX_DIR}/${KERNEL_SRC}.sm_86.ptx")
 endforeach()
 
-# Also generate Blackwell sm_120a PTX for NVFP4 bridge & Tensor Core compat kernel
-foreach(BW_SRC nvfp4_bridge_blackwell tensorcore_compat_nvfp4)
-    add_custom_command(
-        OUTPUT "${SM86_PTX_DIR}/${BW_SRC}.sm_120a.ptx"
-        COMMAND "${CMAKE_CUDA_COMPILER}"
-            -ptx
-            -std=c++20
-            -O3
-            --expt-relaxed-constexpr
-            -Xcompiler=/utf-8
-            -arch=sm_120a
-            -I"${CMAKE_CURRENT_SOURCE_DIR}/include"
-            -o "${SM86_PTX_DIR}/${BW_SRC}.sm_120a.ptx"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/${BW_SRC}.cu"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/${BW_SRC}.cu"
-                "${CMAKE_CURRENT_SOURCE_DIR}/include/rtx3080/kernels.hpp"
-                "${CMAKE_CURRENT_SOURCE_DIR}/include/rtx3080/cuda_runtime_utils.hpp"
-        COMMENT "Generating sm_120a PTX for ${BW_SRC}.cu (Blackwell native FP4/TC audit)"
-        VERBATIM
-    )
-    list(APPEND SM86_PTX_OUTPUTS "${SM86_PTX_DIR}/${BW_SRC}.sm_120a.ptx")
-endforeach()
+# Generate Blackwell PTX only when Blackwell is actually in the target set.
+# This excludes it from strict sm_86 builds and the legacy CUDA 12.8 V100 path.
+if("120a-real" IN_LIST RTX3080_TARGET_ARCHS)
+    foreach(BW_SRC nvfp4_bridge_blackwell tensorcore_compat_nvfp4)
+        add_custom_command(
+            OUTPUT "${SM86_PTX_DIR}/${BW_SRC}.sm_120a.ptx"
+            COMMAND "${CMAKE_CUDA_COMPILER}"
+                -ptx
+                -std=c++20
+                -O3
+                --expt-relaxed-constexpr
+                ${RTX3080_PTX_HOST_FLAGS}
+                -arch=sm_120a
+                "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
+                -o "${SM86_PTX_DIR}/${BW_SRC}.sm_120a.ptx"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/${BW_SRC}.cu"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/${BW_SRC}.cu"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/include/rtx3080/kernels.hpp"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/include/rtx3080/cuda_runtime_utils.hpp"
+            COMMENT "Generating sm_120a PTX for ${BW_SRC}.cu (Blackwell native FP4/TC audit)"
+            VERBATIM
+        )
+        list(APPEND SM86_PTX_OUTPUTS "${SM86_PTX_DIR}/${BW_SRC}.sm_120a.ptx")
+    endforeach()
+endif()
 
 add_custom_target(inspect_sm86_ptx DEPENDS ${SM86_PTX_OUTPUTS})
 

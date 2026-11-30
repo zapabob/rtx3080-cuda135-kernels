@@ -18,6 +18,9 @@ struct KernelBenchmarkMetrics {
     double max_abs_error{0.0};
     double max_rel_error{0.0};
     bool passed{false};
+    // Non-zero only for evo-swizzle benchmarks: identifies the measured genome.
+    int genome_swizzle{0};
+    int genome_promote{0};
 };
 
 // -----------------------------------------------------------------------------

@@ -1,3 +1,4 @@
+#include "rtx3080/cli_options.hpp"
 #include "rtx3080/cuda_runtime_utils.hpp"
 #include "rtx3080/kernels.hpp"
 
@@ -9,12 +10,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <random>
 #include <sstream>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace rtx3080 {
@@ -903,6 +904,8 @@ KernelBenchmarkMetrics run_evo_swizzle_gemm_benchmark(
     metrics.max_abs_error = max_abs;
     metrics.max_rel_error = max_rel;
     metrics.passed = (max_abs < 5e-2) && (max_rel < 2e-2);
+    metrics.genome_swizzle = swizzle_m;
+    metrics.genome_promote = promote_tiles;
     return metrics;
 }
 
@@ -1223,8 +1226,10 @@ KernelBenchmarkMetrics run_so8_nvfp4_outlier_benchmark(bool verify_only, const C
     metrics.primary_unit = "GB/s";
     metrics.max_abs_error = max_abs_so8;
     metrics.max_rel_error = rmse_so8;
-    // Verify high fidelity roundtrip and full bandwidth preservation
-    metrics.passed = (sqnr_so8 >= 17.0) && (gbps >= 300.0);
+    // Verify fidelity on the reduced smoke-test input. Enforce the bandwidth
+    // floor only in full benchmarks, where the tensor is large enough to
+    // measure kernel throughput without launch overhead dominating the result.
+    metrics.passed = (sqnr_so8 >= 17.0) && (verify_only || gbps >= 300.0);
     return metrics;
 }
 
@@ -1455,9 +1460,41 @@ KernelBenchmarkMetrics run_so8t_octonion_tc_gemm_benchmark(bool verify_only, con
     return metrics;
 }
 
+void write_probe_report(
+    const std::string& path,
+    const DeviceProfile& profile,
+    const TensorCoreRateProbeResult& rate) {
+    std::ofstream ofs(path, std::ios::out | std::ios::trunc);
+    if (!ofs.is_open()) {
+        throw std::runtime_error("Failed to open probe report path for writing: " + path);
+    }
+    ofs << std::fixed << std::setprecision(4);
+    ofs << "{\n";
+    ofs << "  \"device\": {\n";
+    ofs << "    \"name\": \"" << profile.name << "\",\n";
+    ofs << "    \"compute_capability\": \"" << profile.sm_major << "." << profile.sm_minor << "\"\n";
+    ofs << "  },\n";
+    ofs << "  \"tensorcore_rate\": {\n";
+    ofs << "    \"fp16_acc16_tflops\": " << rate.fp16_acc_fp16_tflops << ",\n";
+    ofs << "    \"fp16_acc32_tflops\": " << rate.fp16_acc_fp32_tflops << ",\n";
+    ofs << "    \"bf16_acc32_tflops\": " << rate.bf16_acc_fp32_tflops << ",\n";
+    ofs << "    \"tf32_acc32_tflops\": " << rate.tf32_acc_fp32_tflops << ",\n";
+    ofs << "    \"fp32_acc_to_fp16_acc_ratio\": " << rate.fp32_to_fp16_ratio << ",\n";
+    ofs << "    \"full_rate_fp32_acc_detected\": "
+        << (rate.full_rate_fp32_acc_detected ? "true" : "false") << ",\n";
+    ofs << "    \"status_label\": \"" << rate.status_label << "\"\n";
+    ofs << "  }\n";
+    ofs << "}\n";
+    ofs.flush();
+    if (!ofs) {
+        throw std::runtime_error("Failed to write probe report: " + path);
+    }
+}
+
 void write_json_report(
     const std::string& path,
     const DeviceProfile& profile,
+    bool verify_only,
     int warp_occ_blocks,
     const std::vector<KernelBenchmarkMetrics>& results) {
     std::ofstream ofs(path, std::ios::out | std::ios::trunc);
@@ -1466,7 +1503,9 @@ void write_json_report(
     }
 
     ofs << "{\n";
+    ofs << "  \"verify_only\": " << (verify_only ? "true" : "false") << ",\n";
     ofs << "  \"device\": {\n";
+    ofs << "    \"index\": " << profile.device_id << ",\n";
     ofs << "    \"name\": \"" << profile.name << "\",\n";
     ofs << "    \"compute_capability\": \"" << profile.sm_major << "." << profile.sm_minor << "\",\n";
     ofs << "    \"is_rtx3080_sm86\": " << (profile.is_ampere_sm86() ? "true" : "false") << ",\n";
@@ -1489,11 +1528,17 @@ void write_json_report(
         ofs << "      \"unit\": \"" << r.primary_unit << "\",\n";
         ofs << "      \"max_abs_error\": " << std::scientific << std::setprecision(3) << r.max_abs_error << ",\n";
         ofs << "      \"max_rel_error\": " << std::scientific << std::setprecision(3) << r.max_rel_error << ",\n";
+        ofs << "      \"genome_swizzle\": " << r.genome_swizzle << ",\n";
+        ofs << "      \"genome_promote\": " << r.genome_promote << ",\n";
         ofs << "      \"passed\": " << (r.passed ? "true" : "false") << "\n";
         ofs << "    }" << ((i + 1U < results.size()) ? "," : "") << "\n";
     }
     ofs << "  ]\n";
     ofs << "}\n";
+    ofs.flush();
+    if (!ofs) {
+        throw std::runtime_error("Failed to write JSON report: " + path);
+    }
 }
 
 KernelBenchmarkMetrics run_so8t_triality_triple_tc_gemm_benchmark(
@@ -1617,29 +1662,55 @@ KernelBenchmarkMetrics run_so8t_triality_triple_tc_gemm_benchmark(
 }  // namespace rtx3080
 
 int main(int argc, char** argv) {
-    bool verify_only = false;
-    std::string report_path;
-    int evo_swizzle = 8;
-    int evo_promote = 4;
-
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view arg(argv[i]);
-        if (arg == "--verify-only") {
-            verify_only = true;
-        } else if (arg == "--report" && (i + 1) < argc) {
-            report_path = argv[++i];
-        } else if (arg == "--evo-swizzle" && (i + 1) < argc) {
-            evo_swizzle = std::stoi(argv[++i]);
-        } else if (arg == "--evo-promote" && (i + 1) < argc) {
-            evo_promote = std::stoi(argv[++i]);
-        }
-    }
-
     try {
-        const auto profile = rtx3080::query_device_profile(0);
+        const auto options = rtx3080::parse_cli_options(argc, argv);
+        if (options.show_help) {
+            std::fputs(rtx3080::kCliUsage, stdout);
+            return 0;
+        }
+
+        int device_count = 0;
+        RTX3080_CUDA_CHECK(cudaGetDeviceCount(&device_count));
+        if (options.list_devices) {
+            std::fputs("Visible CUDA devices (indices follow CUDA_VISIBLE_DEVICES):\n", stdout);
+            if (device_count == 0) {
+                std::fputs("No CUDA devices are visible to this process.\n", stdout);
+            }
+            for (int index = 0; index < device_count; ++index) {
+                const auto device = rtx3080::query_device_profile(index);
+                std::ostringstream oss;
+                oss << "[" << index << "] " << device.name
+                    << " | sm_" << device.sm_major << device.sm_minor
+                    << " | memory=" << (device.global_mem_bytes / (1024U * 1024U)) << " MiB\n";
+                std::fputs(oss.str().c_str(), stdout);
+            }
+            return 0;
+        }
+
+        rtx3080::validate_device_index(options.device_index, device_count);
+        // Select the process-visible ordinal before creating a stream, cuBLAS
+        // handle, event, or device allocation. Never fall back to another GPU.
+        RTX3080_CUDA_CHECK(cudaSetDevice(options.device_index));
+        int selected_device = -1;
+        RTX3080_CUDA_CHECK(cudaGetDevice(&selected_device));
+        if (selected_device != options.device_index) {
+            throw std::runtime_error("CUDA did not select the requested device");
+        }
+        const auto profile = rtx3080::query_device_profile(selected_device);
+        const bool verify_only = options.verify_only;
+        const auto& report_path = options.report_path;
+        const int evo_swizzle = options.evo_swizzle;
+        const int evo_promote = options.evo_promote;
+        const auto& only_benchmark = options.only_benchmark;
+        const auto selected = [&only_benchmark, sweep = options.evo_sweep](const char* name) {
+            if (sweep) {
+                return false;  // --evo-sweep runs only the four evo genomes
+            }
+            return only_benchmark.empty() || only_benchmark == name;
+        };
         {
             std::ostringstream oss;
-            oss << "GPU=" << profile.name
+            oss << "VisibleDevice=" << selected_device << " GPU=" << profile.name
                 << " sm_" << profile.sm_major << profile.sm_minor
                 << " SMs=" << profile.sm_count
                 << " L2=" << (profile.l2_cache_bytes / 1024) << "KB"
@@ -1658,26 +1729,38 @@ int main(int argc, char** argv) {
                 "native sm_86 SASS is embedded in fatbin for direct RTX 3080 execution.");
         }
 
-        const int warp_occ_blocks = rtx3080::query_warp_wave_sim_max_active_blocks_per_sm(256);
-        {
+        // Probe kernels are independent of the tuned kernel; skip them on the
+        // --only fast path so a tuner evaluation pays just one kernel launch.
+        int warp_occ_blocks = 0;
+        if (only_benchmark.empty() && !options.evo_sweep) {
+            warp_occ_blocks = rtx3080::query_warp_wave_sim_max_active_blocks_per_sm(256);
             std::ostringstream oss;
             oss << "warp_wave_sim_cuda135 occupancy: max_active_blocks_per_sm=" << warp_occ_blocks
                 << " (256 threads/block)";
             rtx3080::log_info("Occupancy", oss.str());
-        }
 
-        const auto tc_info = rtx3080::query_tensorcore_compat_info(0);
-        {
-            std::ostringstream oss;
-            oss << "TensorCore=" << tc_info.tensorcore_gen
-                << " | NVFP4Path=" << tc_info.nvfp4_exec_path
-                << " | NativeFP4TC=" << (tc_info.supports_native_nvfp4_tc ? "true" : "false");
-            rtx3080::log_info("TensorCore", oss.str());
+            const auto tc_info = rtx3080::query_tensorcore_compat_info(selected_device);
+            std::ostringstream tc_oss;
+            tc_oss << "TensorCore=" << tc_info.tensorcore_gen
+                   << " | NVFP4Path=" << tc_info.nvfp4_exec_path
+                   << " | NativeFP4TC=" << (tc_info.supports_native_nvfp4_tc ? "true" : "false");
+            rtx3080::log_info("TensorCore", tc_oss.str());
         }
 
         rtx3080::CudaStream stream;
-        const auto tc_rate = rtx3080::run_tensorcore_rate_probe(verify_only, stream.get());
-        {
+        if (options.probe_only) {
+            const auto tc_rate = rtx3080::run_tensorcore_rate_probe(verify_only, stream.get());
+            rtx3080::write_probe_report(report_path, profile, tc_rate);
+            std::ostringstream oss;
+            oss << "FP16(acc16)=" << std::fixed << std::setprecision(2) << tc_rate.fp16_acc_fp16_tflops
+                << " TFLOPS | FP16(acc32)=" << tc_rate.fp16_acc_fp32_tflops << " TFLOPS"
+                << " | Ratio=" << std::setprecision(3) << tc_rate.fp32_to_fp16_ratio
+                << " | Status=" << tc_rate.status_label;
+            rtx3080::log_info("ProbeOnly", oss.str());
+            return 0;
+        }
+        if (only_benchmark.empty() && !options.evo_sweep) {
+            const auto tc_rate = rtx3080::run_tensorcore_rate_probe(verify_only, stream.get());
             std::ostringstream oss;
             oss << "FP16(acc16)=" << std::fixed << std::setprecision(2) << tc_rate.fp16_acc_fp16_tflops << " TFLOPS"
                 << " | FP16(acc32)=" << tc_rate.fp16_acc_fp32_tflops << " TFLOPS"
@@ -1689,22 +1772,67 @@ int main(int argc, char** argv) {
         }
 
         std::vector<rtx3080::KernelBenchmarkMetrics> results;
-        results.push_back(rtx3080::run_gemm_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_memory_bound_benchmark(verify_only, false, stream));
-        results.push_back(rtx3080::run_memory_bound_benchmark(verify_only, true, stream));
-        results.push_back(rtx3080::run_warp_compute_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_w4a16_gemm_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_flash_attention2_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_nvfp4_bridge_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_nvfp4_tensorcore_compat_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_fp16acc_promoted_gemm_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_evo_swizzle_gemm_benchmark(verify_only, evo_swizzle, evo_promote, stream));
-        results.push_back(rtx3080::run_evo_v2_gemm_benchmark(verify_only, -1, stream));
-        results.push_back(rtx3080::run_ptx_ldmatrix_xor_gemm_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_so8_nvfp4_outlier_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_so8t_triality_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_so8t_octonion_tc_gemm_benchmark(verify_only, stream));
-        results.push_back(rtx3080::run_so8t_triality_triple_tc_gemm_benchmark(verify_only, stream));
+        if (selected("gemm")) {
+            results.push_back(rtx3080::run_gemm_benchmark(verify_only, stream));
+        }
+        if (selected("memory_off")) {
+            results.push_back(rtx3080::run_memory_bound_benchmark(verify_only, false, stream));
+        }
+        if (selected("memory_on")) {
+            results.push_back(rtx3080::run_memory_bound_benchmark(verify_only, true, stream));
+        }
+        if (selected("warp")) {
+            results.push_back(rtx3080::run_warp_compute_benchmark(verify_only, stream));
+        }
+        if (selected("w4a16")) {
+            results.push_back(rtx3080::run_w4a16_gemm_benchmark(verify_only, stream));
+        }
+        if (selected("flash")) {
+            results.push_back(rtx3080::run_flash_attention2_benchmark(verify_only, stream));
+        }
+        if (selected("nvfp4_bridge")) {
+            results.push_back(rtx3080::run_nvfp4_bridge_benchmark(verify_only, stream));
+        }
+        if (selected("nvfp4_tc")) {
+            results.push_back(rtx3080::run_nvfp4_tensorcore_compat_benchmark(verify_only, stream));
+        }
+        if (selected("fp16acc")) {
+            results.push_back(rtx3080::run_fp16acc_promoted_gemm_benchmark(verify_only, stream));
+        }
+        if (options.evo_sweep) {
+            // One CUDA process measures the whole dispatch space; the tuner then
+            // needs two process starts per repeat instead of eight.
+            for (const int sw : {4, 8, 16}) {
+                for (const int pr : {4, 8}) {
+                    if (pr == 8 && sw != 8) {
+                        continue;  // dispatcher would silently substitute another genome
+                    }
+                    results.push_back(
+                        rtx3080::run_evo_swizzle_gemm_benchmark(verify_only, sw, pr, stream)
+                    );
+                }
+            }
+        } else if (selected("evo_swizzle")) {
+            results.push_back(rtx3080::run_evo_swizzle_gemm_benchmark(verify_only, evo_swizzle, evo_promote, stream));
+        }
+        if (selected("evo_v2")) {
+            results.push_back(rtx3080::run_evo_v2_gemm_benchmark(verify_only, -1, stream));
+        }
+        if (selected("ldmatrix_xor")) {
+            results.push_back(rtx3080::run_ptx_ldmatrix_xor_gemm_benchmark(verify_only, stream));
+        }
+        if (selected("so8_outlier")) {
+            results.push_back(rtx3080::run_so8_nvfp4_outlier_benchmark(verify_only, stream));
+        }
+        if (selected("so8t_triality")) {
+            results.push_back(rtx3080::run_so8t_triality_benchmark(verify_only, stream));
+        }
+        if (selected("so8t_octonion")) {
+            results.push_back(rtx3080::run_so8t_octonion_tc_gemm_benchmark(verify_only, stream));
+        }
+        if (selected("so8t_triple")) {
+            results.push_back(rtx3080::run_so8t_triality_triple_tc_gemm_benchmark(verify_only, stream));
+        }
 
         bool all_passed = true;
         for (const auto& r : results) {
@@ -1723,7 +1851,7 @@ int main(int argc, char** argv) {
         }
 
         if (!report_path.empty()) {
-            rtx3080::write_json_report(report_path, profile, warp_occ_blocks, results);
+            rtx3080::write_json_report(report_path, profile, verify_only, warp_occ_blocks, results);
             rtx3080::log_info("Report", "Wrote JSON benchmark report to " + report_path);
         }
 

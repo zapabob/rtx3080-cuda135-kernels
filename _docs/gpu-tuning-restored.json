@@ -1,0 +1,14 @@
+[
+  {
+    "Kind": "persistence_mode",
+    "GpuIndex": 0,
+    "ExitCode": 0,
+    "Output": "Setting persistence mode is not supported for GPU 00000000:01:00.0 on this platform.\r\nTreating as warning and moving on.\r\nAll done."
+  },
+  {
+    "Kind": "persistence_mode",
+    "GpuIndex": 1,
+    "ExitCode": 0,
+    "Output": "Setting persistence mode is not supported for GPU 00000000:04:00.0 on this platform.\r\nTreating as warning and moving on.\r\nAll done."
+  }
+]

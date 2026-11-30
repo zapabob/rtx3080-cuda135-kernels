@@ -1,0 +1,199 @@
+#pragma once
+
+// This header deliberately has no CUDA dependencies. Command-line validation
+// must finish before the executable touches the CUDA runtime.
+#include <charconv>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+
+namespace rtx3080 {
+
+struct CliOptions {
+    bool show_help{false};
+    bool list_devices{false};
+    bool verify_only{false};
+    int device_index{0};
+    std::string report_path;
+    int evo_swizzle{8};
+    int evo_promote{4};
+    // Empty means run the full suite. A name restricts execution to one benchmark,
+    // which is the low-latency path used by the evolutionary tuner.
+    std::string only_benchmark;
+    // Run all four dispatched evo genomes in one process, avoiding four CUDA
+    // context startups per population sample.
+    bool evo_sweep{false};
+    // Run only the Tensor Core FP32-accumulate rate probe and write a small report.
+    bool probe_only{false};
+};
+
+inline constexpr const char* kCliUsage =
+    "Usage: rtx3080_kernel_suite [options]\n"
+    "\n"
+    "  --help, -h             Show this help without initializing CUDA.\n"
+    "  --list-devices         List visible CUDA devices and exit.\n"
+    "  --device N             Select a visible CUDA device index (default: 0).\n"
+    "  --verify-only          Check kernels with smaller inputs and fewer iterations.\n"
+    "  --report PATH          Write a JSON report; its parent directory must exist.\n"
+    "  --evo-swizzle N        Evo swizzle: 4, 8, or 16 (default: 8).\n"
+    "  --evo-promote N        Evo promotion interval: 4 or 8 (default: 4).\n"
+    "  --only NAME            Run one benchmark only (fast tuner path).\n"
+    "  --evo-sweep            Run all four evo genomes in one process.\n"
+    "  --probe-only           Run the Tensor Core rate probe only (requires --report).\n"
+    "\n"
+    "--only names: gemm, memory_off, memory_on, warp, w4a16, flash,\n"
+    "  nvfp4_bridge, nvfp4_tc, fp16acc, evo_swizzle, evo_v2, ldmatrix_xor,\n"
+    "  so8_outlier, so8t_triality, so8t_octonion, so8t_triple.\n"
+    "\n"
+    "Both normal and --verify-only runs check numerical results.\n"
+    "Supported (swizzle, promote) pairs: (4,4), (8,4), (8,8), (16,4).\n"
+    "Device indices are local to this process after CUDA_VISIBLE_DEVICES filtering;\n"
+    "they need not match nvidia-smi indices. --list-devices runs on its own.\n"
+    "Options take separate values (for example, --device 1) and may appear once.\n";
+
+namespace cli_detail {
+
+inline void mark_once(bool& seen, std::string_view option) {
+    if (seen) {
+        throw std::invalid_argument("Duplicate option: " + std::string(option));
+    }
+    seen = true;
+}
+
+inline std::string_view take_value(
+    int& index, int argc, const char* const* argv, std::string_view option) {
+    if (index + 1 >= argc) {
+        throw std::invalid_argument("Missing value for " + std::string(option));
+    }
+    const std::string_view value(argv[++index]);
+    if (value.empty() || value.substr(0, 2) == "--" || value == "-h") {
+        throw std::invalid_argument("Missing value for " + std::string(option));
+    }
+    return value;
+}
+
+inline int nonnegative_integer(std::string_view value, std::string_view option) {
+    int result = 0;
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
+    if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+        result < 0 || value.empty() || value.front() < '0' || value.front() > '9') {
+        throw std::invalid_argument(
+            std::string(option) + " requires a nonnegative decimal integer in the int range: " +
+            std::string(value));
+    }
+    return result;
+}
+
+}  // namespace cli_detail
+
+/// Benchmark tokens accepted by --only. Kept here so CLI validation stays CUDA-free.
+inline bool is_supported_benchmark_name(const std::string_view name) noexcept {
+    constexpr std::string_view kNames[] = {
+        "gemm",          "memory_off",    "memory_on",     "warp",
+        "w4a16",         "flash",         "nvfp4_bridge",  "nvfp4_tc",
+        "fp16acc",       "evo_swizzle",   "evo_v2",        "ldmatrix_xor",
+        "so8_outlier",   "so8t_triality", "so8t_octonion", "so8t_triple",
+    };
+    for (const std::string_view candidate : kNames) {
+        if (candidate == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline CliOptions parse_cli_options(int argc, const char* const* argv) {
+    CliOptions options;
+    bool help_seen = false;
+    bool list_seen = false;
+    bool verify_seen = false;
+    bool device_seen = false;
+    bool report_seen = false;
+    bool swizzle_seen = false;
+    bool promote_seen = false;
+    bool only_seen = false;
+    bool sweep_seen = false;
+    bool probe_seen = false;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--help" || arg == "-h") {
+            cli_detail::mark_once(help_seen, arg);
+            options.show_help = true;
+        } else if (arg == "--list-devices") {
+            cli_detail::mark_once(list_seen, arg);
+            options.list_devices = true;
+        } else if (arg == "--verify-only") {
+            cli_detail::mark_once(verify_seen, arg);
+            options.verify_only = true;
+        } else if (arg == "--device") {
+            cli_detail::mark_once(device_seen, arg);
+            options.device_index = cli_detail::nonnegative_integer(
+                cli_detail::take_value(i, argc, argv, arg), arg);
+        } else if (arg == "--report") {
+            cli_detail::mark_once(report_seen, arg);
+            options.report_path = cli_detail::take_value(i, argc, argv, arg);
+        } else if (arg == "--evo-swizzle") {
+            cli_detail::mark_once(swizzle_seen, arg);
+            options.evo_swizzle = cli_detail::nonnegative_integer(
+                cli_detail::take_value(i, argc, argv, arg), arg);
+        } else if (arg == "--evo-promote") {
+            cli_detail::mark_once(promote_seen, arg);
+            options.evo_promote = cli_detail::nonnegative_integer(
+                cli_detail::take_value(i, argc, argv, arg), arg);
+        } else if (arg == "--evo-sweep") {
+            cli_detail::mark_once(sweep_seen, arg);
+            options.evo_sweep = true;
+        } else if (arg == "--probe-only") {
+            cli_detail::mark_once(probe_seen, arg);
+            options.probe_only = true;
+        } else if (arg == "--only") {
+            cli_detail::mark_once(only_seen, arg);
+            options.only_benchmark = std::string(cli_detail::take_value(i, argc, argv, arg));
+            if (!is_supported_benchmark_name(options.only_benchmark)) {
+                throw std::invalid_argument(
+                    "--only requires a supported benchmark name: " + options.only_benchmark);
+            }
+        } else {
+            throw std::invalid_argument("Unknown argument: " + std::string(arg));
+        }
+    }
+
+    if (options.evo_swizzle != 4 && options.evo_swizzle != 8 && options.evo_swizzle != 16) {
+        throw std::invalid_argument("--evo-swizzle must be 4, 8, or 16");
+    }
+    if (options.evo_promote != 4 && options.evo_promote != 8) {
+        throw std::invalid_argument("--evo-promote must be 4 or 8");
+    }
+    // The kernel dispatcher otherwise silently substitutes a different genome.
+    if (options.evo_promote == 8 && options.evo_swizzle != 8) {
+        throw std::invalid_argument("--evo-promote 8 requires --evo-swizzle 8");
+    }
+    if (options.list_devices &&
+        (verify_seen || device_seen || report_seen || swizzle_seen || promote_seen || only_seen ||
+         sweep_seen || probe_seen)) {
+        throw std::invalid_argument("--list-devices cannot be combined with benchmark options");
+    }
+    if (options.probe_only && options.report_path.empty()) {
+        throw std::invalid_argument("--probe-only requires --report PATH");
+    }
+    if (options.probe_only && (!options.only_benchmark.empty() || options.evo_sweep)) {
+        throw std::invalid_argument("--probe-only cannot be combined with --only or --evo-sweep");
+    }
+    return options;
+}
+
+inline void validate_device_index(int device_index, int visible_device_count) {
+    if (visible_device_count <= 0) {
+        throw std::runtime_error("No CUDA devices are visible to this process");
+    }
+    if (device_index < 0 || device_index >= visible_device_count) {
+        throw std::invalid_argument(
+            "Visible CUDA device index " + std::to_string(device_index) +
+            " is out of range (0.." + std::to_string(visible_device_count - 1) +
+            "). Use --list-devices; indices follow CUDA_VISIBLE_DEVICES.");
+    }
+}
+
+}  // namespace rtx3080
