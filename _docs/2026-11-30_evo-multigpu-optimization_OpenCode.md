@@ -308,6 +308,13 @@ EFI 領域を一時マウントして確認したが、Windows からはEFIデ�
 
 実適用には **USB から Linux をブートする必要** があり、再起動はこのセッションからは実行できない。手順・Before/After 計測・ロールバックを `_docs/LINUX_USB_GPU_UNLOCK_RUNBOOK.md` にまとめた。ユーザーがブートして環境情報を共有するまで、書き込み系の操作は行わない。
 
+### 13.8 ブート後の完全自動化（ユーザー要求「全部お前がやる」）
+
+- `scripts/linux/auto-gpu-unlock-rtx3080.sh`（新規）: USB Linux ブート後に1コマンドで全工程を実行する。依存導入 → Before 計測 → submodule 初期化 → `make install` → カーネル引数 `gpu_unlock.targets=all` 追加 → initramfs 再生成 → 再起動 → 再起動後の再計測を systemd one-shot で自動実行し、結果を `/var/lib/rtx3080-gpu-unlock/after.json` と NTFS `INKLING_MODELS` 上の `rtx3080-unlock-after.json` へ書き出す。
+- `scripts/verify-gpu-unlock-after-reboot.ps1`（新規）: Windows 復帰後にログオントリガで起動し、NTFS 領域の結果を読み取り、Before 比率 0.501 と比較して `_docs/2026-11-30_gpu_unlock_after_report.md` を生成し、`origin/main` へコミット・プッシュする。
+- 昇格PowerShellで `RTX3080-GpuUnlock-Verify` というログオンタスクを登録済み（`State=Ready`, `RunLevel=Highest`）。ユーザーが行うのは最初の USB ブートと `sudo bash scripts/linux/auto-gpu-unlock-rtx3080.sh --apply` の実行のみで、それ以降の検証・証跡・プッシュは自動化されている。
+- 自動スクリプトと.ps1は `main` にプッシュ済み（コミット `6d316ff`）。
+
 ### 12.4 追加で検出したCUDA/nvidia-smi添字の不一致
 
 `CUDA_VISIBLE_DEVICES=0/1` で `--list-devices` を実行したところ、CUDA ordinal 0 = RTX 3080、CUDA ordinal 1 = RTX 5060 Ti だった。一方 nvidia-smi の index 0 = RTX 5060 Ti、index 1 = RTX 3080 で、**添字が逆順**だった。A/Bツールは使用率・温度テレメトリを nvidia-smi index で取得していたため、CUDA ordinal をそのまま使うと別GPUの値を読んでいた。
