@@ -1,0 +1,288 @@
+"""CPU-only tests for the multi-GPU evolutionary tuner (no CUDA required)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_MODULE_PATH = REPO_ROOT / "scripts" / "evo_cuda_search.py"
+_SPEC = importlib.util.spec_from_file_location("evo_cuda_search", _MODULE_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+evo = importlib.util.module_from_spec(_SPEC)
+sys.modules["evo_cuda_search"] = evo
+_SPEC.loader.exec_module(evo)
+
+
+def _device(ordinal: int = 0, name: str = "GPU") -> evo.GpuDevice:
+    return evo.GpuDevice(
+        ordinal=ordinal, name=name, sm="sm_86", memory_mib=10240, visible_id=ordinal
+    )
+
+
+def test_radical_inverse() -> None:
+    assert evo.radical_inverse(1, 2) == 0.5
+    assert evo.radical_inverse(2, 2) == 0.25
+    assert evo.radical_inverse(3, 2) == 0.75
+
+
+def test_initial_population_is_unique_and_deterministic() -> None:
+    population = evo.build_initial_population(16, 20261128)
+    assert len(population) == len(evo.VALID_GENOMES)
+    assert set(population) == set(evo.VALID_GENOMES)
+    assert population == evo.build_initial_population(16, 20261128)
+
+
+def test_schedule_slots_never_share_a_gpu() -> None:
+    devices = [_device(index) for index in range(3)]
+    tasks = [
+        (genome, device)
+        for genome in evo.VALID_GENOMES[:2]
+        for device in devices
+    ]
+    slots = evo._schedule_slots(tasks, devices, 2)
+    assert sum(len(slot) for slot in slots) == len(tasks)
+    for slot in slots:
+        assert len(slot) <= 2
+        assert len({task[1].ordinal for task in slot}) == len(slot)
+
+
+def _fake_run(report: dict[str, object], *, returncode: int = 0):
+    def fake_subprocess_run(cmd, **kwargs):
+        report_path = Path(cmd[cmd.index("--report") + 1])
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        return types.SimpleNamespace(returncode=returncode, stdout="", stderr="")
+
+    return fake_subprocess_run
+
+
+def test_evaluate_genome_reads_target_and_pins_gpu(monkeypatch, tmp_path) -> None:
+    report = {
+        "benchmarks": [
+            {
+                "name": "gemm_ampere_evo_swizzle (tuned)",
+                "throughput": 72.5,
+                "elapsed_ms": 0.23,
+                "max_abs_error": 1e-4,
+                "passed": True,
+            }
+        ]
+    }
+    captured: dict[str, object] = {}
+
+    def fake_subprocess_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs["env"]
+        report_path = Path(cmd[cmd.index("--report") + 1])
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(evo.subprocess, "run", fake_subprocess_run)
+    result = evo.evaluate_genome(
+        Path("fake.exe"),
+        evo.KernelGenome(8, 8),
+        tmp_path,
+        _device(1, "RTX 3080"),
+        only_benchmark="evo_swizzle",
+    )
+    assert result.passed and result.tflops == 72.5
+    assert result.device_ordinal == 1 and result.returncode == 0
+    assert captured["env"]["CUDA_VISIBLE_DEVICES"] == "1"
+    assert captured["cmd"][captured["cmd"].index("--only") + 1] == "evo_swizzle"
+    assert captured["cmd"][captured["cmd"].index("--device") + 1] == "0"
+
+
+def test_unrelated_benchmark_failure_does_not_reject_target(monkeypatch, tmp_path) -> None:
+    report = {
+        "benchmarks": [
+            {"name": "unrelated_failing_kernel", "passed": False},
+            {
+                "name": "gemm_ampere_evo_swizzle (tuned)",
+                "throughput": 60.0,
+                "elapsed_ms": 0.3,
+                "max_abs_error": 0.0,
+                "passed": True,
+            },
+        ]
+    }
+    monkeypatch.setattr(evo.subprocess, "run", _fake_run(report, returncode=1))
+    result = evo.evaluate_genome(
+        Path("fake.exe"), evo.KernelGenome(4, 4), tmp_path, _device(), only_benchmark=None
+    )
+    assert result.passed and result.tflops == 60.0 and result.returncode == 1
+
+
+def test_missing_report_is_a_failure(monkeypatch, tmp_path) -> None:
+    def no_report(cmd, **kwargs):
+        return types.SimpleNamespace(returncode=1, stdout="", stderr="crash")
+
+    monkeypatch.setattr(evo.subprocess, "run", no_report)
+    result = evo.evaluate_genome(
+        Path("fake.exe"), evo.KernelGenome(8, 4), tmp_path, _device()
+    )
+    assert not result.passed and result.tflops == 0.0
+
+
+def test_evaluate_sweep_parses_all_genomes(monkeypatch, tmp_path) -> None:
+    report = {
+        "benchmarks": [
+            {
+                "name": "gemm_ampere_evo_swizzle (swept)",
+                "genome_swizzle": sw,
+                "genome_promote": pr,
+                "throughput": 50.0 + sw,
+                "elapsed_ms": 0.2,
+                "max_abs_error": 0.0,
+                "passed": True,
+            }
+            for sw, pr in ((4, 4), (8, 4), (8, 8), (16, 4))
+        ]
+    }
+    monkeypatch.setattr(evo.subprocess, "run", _fake_run(report))
+    parsed = evo.evaluate_sweep(Path("fake.exe"), tmp_path, _device())
+    assert set(parsed) == set(evo.VALID_GENOMES)
+    assert parsed[evo.KernelGenome(8, 4)].tflops == 58.0
+
+
+def test_run_evolution_writes_per_device_summary(monkeypatch, tmp_path) -> None:
+    devices = [_device(0, "RTX 3080"), _device(1, "RTX 5060 Ti")]
+    monkeypatch.setattr(evo, "discover_devices", lambda exe_path, timeout=30.0: devices)
+
+    def fake_evaluate(exe_path, genome, work_dir, device, **kwargs):
+        base = 50.0 + genome.swizzle_m
+        if device.ordinal == 1:
+            base += 10.0
+        return evo.EvalResult(
+            genome=genome,
+            tflops=base,
+            elapsed_ms=0.2,
+            max_abs_error=0.0,
+            passed=True,
+            device_ordinal=device.ordinal,
+            device_name=device.name,
+            wall_ms=100.0,
+            returncode=0,
+        )
+
+    monkeypatch.setattr(evo, "evaluate_genome", fake_evaluate)
+    summary = evo.run_evolution(
+        Path("fake.exe"),
+        tmp_path,
+        generations=3,
+        pop_size=6,
+        workers=2,
+        mode="exhaustive",
+    )
+    assert summary["timing"]["evaluation_count"] == 8
+    assert set(summary["per_device_best"]) == {"0", "1"}
+    assert summary["best"] is not None
+    assert (tmp_path / "evo_search_summary.json").exists()
+
+
+def test_evolve_population_stays_in_dispatch_space() -> None:
+    import random
+
+    elites = [evo.KernelGenome(8, 4), evo.KernelGenome(16, 4)]
+    for seed in range(50):
+        population = evo.evolve_population(elites, 8, random.Random(seed))
+        assert len(population) == 8
+        assert all(genome in evo.VALID_GENOMES for genome in population)
+
+
+def test_aggregate_elites_uses_rank_sum(monkeypatch) -> None:
+    devices = [_device(0), _device(1)]
+    cache = {
+        (evo.KernelGenome(4, 4), 0): evo.EvalResult(evo.KernelGenome(4, 4), 10, 0.2, 0, True, 0),
+        (evo.KernelGenome(8, 4), 0): evo.EvalResult(evo.KernelGenome(8, 4), 20, 0.2, 0, True, 0),
+        (evo.KernelGenome(4, 4), 1): evo.EvalResult(evo.KernelGenome(4, 4), 100, 0.2, 0, True, 1),
+        (evo.KernelGenome(8, 4), 1): evo.EvalResult(evo.KernelGenome(8, 4), 90, 0.2, 0, True, 1),
+    }
+    elites = evo.aggregate_elites(cache, devices)
+    assert elites[0] == evo.KernelGenome(4, 4)
+
+
+def test_scrambled_radical_inverse_is_deterministic_and_bounded() -> None:
+    values = [evo.scrambled_radical_inverse(index, 3, 1) for index in range(1, 20)]
+    assert values == [evo.scrambled_radical_inverse(index, 3, 1) for index in range(1, 20)]
+    assert all(0.0 <= value < 1.0 for value in values)
+    assert values != [evo.radical_inverse(index, 3) for index in range(1, 20)]
+
+
+def test_merge_repeats_uses_median_and_mad() -> None:
+    genome = evo.KernelGenome(8, 4)
+    samples = [70.0, 71.0, 72.0]
+    results = [
+        evo.EvalResult(genome, tflops, 0.2, 0.0, True, 0, wall_ms=100.0)
+        for tflops in samples
+    ]
+    merged = evo.merge_repeats(results)
+    assert merged.tflops == 71.0
+    assert merged.tflops_mad == 1.0
+    assert merged.repeat_count == 3
+    assert merged.tflops_samples == samples
+    assert merged.wall_ms == 300.0
+
+
+def test_select_best_prefers_stable_candidate() -> None:
+    stable = evo.EvalResult(evo.KernelGenome(4, 4), 70.0, 0.2, 0.0, True, 0, tflops_mad=0.0, repeat_count=5)
+    noisy = evo.EvalResult(evo.KernelGenome(8, 4), 71.0, 0.2, 0.0, True, 0, tflops_mad=8.0, repeat_count=5)
+    assert evo.select_best([noisy, stable]) == stable
+
+
+def test_exact_mode_writes_certificate(monkeypatch, tmp_path) -> None:
+    devices = [_device(0, "RTX 3080")]
+    monkeypatch.setattr(evo, "discover_devices", lambda exe_path, timeout=30.0: devices)
+
+    def fake_evaluate(exe_path, genome, work_dir, device, **kwargs):
+        return evo.EvalResult(
+            genome=genome,
+            tflops=50.0 + genome.swizzle_m,
+            elapsed_ms=0.2,
+            max_abs_error=0.0,
+            passed=True,
+            device_ordinal=device.ordinal,
+            device_name=device.name,
+            wall_ms=100.0,
+            returncode=0,
+        )
+
+    monkeypatch.setattr(evo, "evaluate_genome", fake_evaluate)
+
+    def fake_sweep(exe_path, work_dir, device, **kwargs):
+        return {
+            genome: evo.EvalResult(
+                genome=genome,
+                tflops=50.0 + genome.swizzle_m,
+                elapsed_ms=0.2,
+                max_abs_error=0.0,
+                passed=True,
+                device_ordinal=device.ordinal,
+                device_name=device.name,
+                wall_ms=25.0,
+                returncode=0,
+            )
+            for genome in evo.VALID_GENOMES
+        }
+
+    monkeypatch.setattr(evo, "evaluate_sweep", fake_sweep)
+    summary = evo.run_evolution(
+        Path("fake.exe"), tmp_path, 1, 6, workers=1, mode="exact", repeats=3
+    )
+    assert summary["certificate"] is not None
+    assert summary["timing"]["raw_sample_count"] == 12
+    certificate_path = tmp_path / "exact_optimality_certificate.json"
+    assert certificate_path.exists()
+    certificate = json.loads(certificate_path.read_text(encoding="utf-8"))
+    assert certificate["search_space_size"] == len(evo.VALID_GENOMES)
+    entry = certificate["per_device"]["0"]
+    assert len(entry["candidates"]) == len(evo.VALID_GENOMES)
+    assert entry["confirmed"] is True
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(pytest.main([__file__]))

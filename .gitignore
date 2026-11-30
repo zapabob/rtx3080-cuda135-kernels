@@ -21,3 +21,9 @@ Desktop.ini
 __pycache__/
 *.pyc
 .venv/
+
+# Local workstation settings and execution evidence
+gpu-workstation.local.json
+*.local.json
+reports/
+logs/

@@ -1,0 +1,59 @@
+name: PowerShell workflows
+
+on:
+  push:
+    paths:
+      - 'Start-GpuWorkstation.ps1'
+      - 'Start-GpuWorkstation.cmd'
+      - 'scripts/*.ps1'
+      - 'scripts/*.psm1'
+      - 'config/**'
+      - 'include/rtx3080/cli_options.hpp'
+      - 'src/main.cu'
+      - 'CMakeLists.txt'
+      - 'tests/**'
+      - '.github/workflows/powershell-workflows.yml'
+  pull_request:
+    paths:
+      - 'Start-GpuWorkstation.ps1'
+      - 'Start-GpuWorkstation.cmd'
+      - 'scripts/*.ps1'
+      - 'scripts/*.psm1'
+      - 'config/**'
+      - 'include/rtx3080/cli_options.hpp'
+      - 'src/main.cu'
+      - 'CMakeLists.txt'
+      - 'tests/**'
+      - '.github/workflows/powershell-workflows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  powershell:
+    name: Windows ${{ matrix.shell }} (no GPU required)
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Parse and exercise launch workflows
+        shell: ${{ matrix.shell }}
+        run: ./tests/powershell/test-workflows.ps1
+
+  cli:
+    name: CPU-only CLI parser
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and run argument validation tests
+        run: |
+          g++ -std=c++20 -Wall -Wextra -Werror -I include tests/cli_options_test.cpp -o /tmp/cli_options_test
+          /tmp/cli_options_test

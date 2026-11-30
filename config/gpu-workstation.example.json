@@ -1,0 +1,39 @@
+{
+  "Version": 1,
+  "NvidiaSmiPath": "nvidia-smi",
+  "Build": {
+    "Directory": "build-cuda135",
+    "CudaRoot": "",
+    "Jobs": 4,
+    "StrictSm86Only": false
+  },
+  "Llama": {
+    "ServerPath": "",
+    "ModelPath": "",
+    "ContextSize": 4096,
+    "GpuLayers": 99,
+    "Host": "127.0.0.1",
+    "Port": 8080
+  },
+  "Profiles": {
+    "Single": {
+      "Gpus": ["RTX 5060 Ti"],
+      "ReservedGpus": [],
+      "ModelPath": "",
+      "TensorSplit": []
+    },
+    "Dual": {
+      "Gpus": ["RTX 5060 Ti", "RTX 3080"],
+      "ReservedGpus": [],
+      "ModelPath": "",
+      "TensorSplit": []
+    },
+    "VRChat": {
+      "Gpus": ["RTX 3080"],
+      "ReservedGpus": ["RTX 5060 Ti"],
+      "ModelPath": "",
+      "ContextSize": 2048,
+      "TensorSplit": []
+    }
+  }
+}

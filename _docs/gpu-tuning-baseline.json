@@ -1,0 +1,112 @@
+﻿{
+    "Version":  1,
+    "CapturedAt":  "2026-11-30T09:41:27.6637898+09:00",
+    "IsAdmin":  true,
+    "Gpus":  [
+                 {
+                     "Index":  0,
+                     "Uuid":  "GPU-41ca9d79-72ba-17a4-a836-51ff11f9851f",
+                     "Name":  "NVIDIA GeForce RTX 5060 Ti",
+                     "PowerLimitWatts":  180,
+                     "PowerMaxWatts":  180,
+                     "PowerMinWatts":  150
+                 },
+                 {
+                     "Index":  1,
+                     "Uuid":  "GPU-984100e8-108e-dc07-20ac-06adad7ef01e",
+                     "Name":  "NVIDIA GeForce RTX 3080",
+                     "PowerLimitWatts":  320,
+                     "PowerMaxWatts":  350,
+                     "PowerMinWatts":  100
+                 }
+             ],
+    "Actions":  [
+                    {
+                        "Kind":  "persistence_mode",
+                        "Status":  "requested_unverified",
+                        "GpuIndex":  0,
+                        "GpuUuid":  "GPU-41ca9d79-72ba-17a4-a836-51ff11f9851f",
+                        "GpuName":  "NVIDIA GeForce RTX 5060 Ti",
+                        "Reason":  "Requested to reduce CUDA context startup overhead; driver reports N/A, so the effect is not verifiable.",
+                        "ExitCode":  0,
+                        "Output":  "Setting persistence mode is not supported for GPU 00000000:01:00.0 on this platform.\r\nTreating as warning and moving on.\r\nAll done.",
+                        "RestoreArgs":  [
+                                            "-pm",
+                                            "0",
+                                            "-i",
+                                            "0"
+                                        ]
+                    },
+                    {
+                        "Kind":  "power_limit",
+                        "Status":  "rejected",
+                        "GpuIndex":  0,
+                        "GpuUuid":  "GPU-41ca9d79-72ba-17a4-a836-51ff11f9851f",
+                        "GpuName":  "NVIDIA GeForce RTX 5060 Ti",
+                        "Reason":  "Target 350 W exceeds driver maximum 180 W.",
+                        "ExitCode":  null,
+                        "Output":  "",
+                        "RestoreArgs":  [
+
+                                        ]
+                    },
+                    {
+                        "Kind":  "application_clocks",
+                        "Status":  "not_requested",
+                        "GpuIndex":  0,
+                        "GpuUuid":  "GPU-41ca9d79-72ba-17a4-a836-51ff11f9851f",
+                        "GpuName":  "NVIDIA GeForce RTX 5060 Ti",
+                        "Reason":  "Requires explicit -SetAppClocks; deprecated on consumer GeForce drivers.",
+                        "ExitCode":  null,
+                        "Output":  "",
+                        "RestoreArgs":  [
+
+                                        ]
+                    },
+                    {
+                        "Kind":  "persistence_mode",
+                        "Status":  "requested_unverified",
+                        "GpuIndex":  1,
+                        "GpuUuid":  "GPU-984100e8-108e-dc07-20ac-06adad7ef01e",
+                        "GpuName":  "NVIDIA GeForce RTX 3080",
+                        "Reason":  "Requested to reduce CUDA context startup overhead; driver reports N/A, so the effect is not verifiable.",
+                        "ExitCode":  0,
+                        "Output":  "Setting persistence mode is not supported for GPU 00000000:04:00.0 on this platform.\r\nTreating as warning and moving on.\r\nAll done.",
+                        "RestoreArgs":  [
+                                            "-pm",
+                                            "0",
+                                            "-i",
+                                            "1"
+                                        ]
+                    },
+                    {
+                        "Kind":  "power_limit",
+                        "Status":  "applied",
+                        "GpuIndex":  1,
+                        "GpuUuid":  "GPU-984100e8-108e-dc07-20ac-06adad7ef01e",
+                        "GpuName":  "NVIDIA GeForce RTX 3080",
+                        "Reason":  "Target 350 W; active_processes=True; allow_active=True.",
+                        "ExitCode":  0,
+                        "Output":  "Power limit for GPU 00000000:04:00.0 was set to 350.00 W from 320.00 W.\r\nAll done.",
+                        "RestoreArgs":  [
+                                            "-pl",
+                                            "320",
+                                            "-i",
+                                            "1"
+                                        ]
+                    },
+                    {
+                        "Kind":  "application_clocks",
+                        "Status":  "not_requested",
+                        "GpuIndex":  1,
+                        "GpuUuid":  "GPU-984100e8-108e-dc07-20ac-06adad7ef01e",
+                        "GpuName":  "NVIDIA GeForce RTX 3080",
+                        "Reason":  "Requires explicit -SetAppClocks; deprecated on consumer GeForce drivers.",
+                        "ExitCode":  null,
+                        "Output":  "",
+                        "RestoreArgs":  [
+
+                                        ]
+                    }
+                ]
+}
