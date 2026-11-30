@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import sys
 import types
@@ -232,6 +233,52 @@ def test_select_best_prefers_stable_candidate() -> None:
     stable = evo.EvalResult(evo.KernelGenome(4, 4), 70.0, 0.2, 0.0, True, 0, tflops_mad=0.0, repeat_count=5)
     noisy = evo.EvalResult(evo.KernelGenome(8, 4), 71.0, 0.2, 0.0, True, 0, tflops_mad=8.0, repeat_count=5)
     assert evo.select_best([noisy, stable]) == stable
+
+
+def test_evodaemon_evaluates_and_closes(monkeypatch, tmp_path) -> None:
+    class FakeStdin(io.StringIO):
+        def write(self, text):
+            parts = text.split()
+            if len(parts) == 3:
+                Path(parts[-1]).write_text(
+                    json.dumps(
+                        {
+                            "benchmarks": [
+                                {
+                                    "throughput": 71.5,
+                                    "elapsed_ms": 0.25,
+                                    "max_abs_error": 0.0,
+                                    "passed": True,
+                                }
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            return super().write(text)
+
+    class FakeProcess:
+        def __init__(self, *args, **kwargs):
+            self.stdin = FakeStdin()
+            self.stdout = io.StringIO("OK done\n")
+            self.waited = 0
+
+        def wait(self, timeout=None):
+            self.waited += 1
+            return 0
+
+        def terminate(self):
+            pass
+
+    monkeypatch.setattr(evo.subprocess, "Popen", FakeProcess)
+    daemon = evo.EvoDaemon(
+        Path("fake.exe"), evo.GpuDevice(0, "RTX 3080", "sm_86", 10240, 0)
+    )
+    result = daemon.evaluate(evo.KernelGenome(8, 4), tmp_path / "daemon.json")
+    assert result.tflops == 71.5 and result.passed
+    assert result.device_ordinal == 0
+    daemon.close()
+    assert daemon.process.waited == 1
 
 
 def test_exact_mode_writes_certificate(monkeypatch, tmp_path) -> None:

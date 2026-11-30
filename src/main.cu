@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <random>
 #include <sstream>
 #include <string>
@@ -1768,6 +1769,38 @@ int main(int argc, char** argv) {
         }
 
         rtx3080::CudaStream stream;
+        if (options.daemon) {
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                std::istringstream parser(line);
+                int swizzle = 0;
+                int promote = 0;
+                std::string report;
+                if (!(parser >> swizzle >> promote >> report) || report.empty()) {
+                    std::cout << "ERR invalid request" << std::endl;
+                    continue;
+                }
+                if (swizzle != 4 && swizzle != 8 && swizzle != 16) {
+                    std::cout << "ERR invalid swizzle" << std::endl;
+                    continue;
+                }
+                if (promote != 4 && promote != 8) {
+                    std::cout << "ERR invalid promote" << std::endl;
+                    continue;
+                }
+                try {
+                    const auto metrics = rtx3080::run_evo_swizzle_gemm_benchmark(
+                        false, swizzle, promote, stream
+                    );
+                    std::vector<rtx3080::KernelBenchmarkMetrics> single{metrics};
+                    rtx3080::write_json_report(report, profile, false, 0, single);
+                    std::cout << "OK " << report << std::endl;
+                } catch (const std::exception& ex) {
+                    std::cout << "ERR " << ex.what() << std::endl;
+                }
+            }
+            return 0;
+        }
         if (options.probe_only) {
             const auto tc_rate = rtx3080::run_tensorcore_rate_probe(verify_only, stream.get());
             rtx3080::write_probe_report(report_path, profile, tc_rate);
