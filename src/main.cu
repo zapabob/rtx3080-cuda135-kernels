@@ -1806,11 +1806,15 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 try {
-                    const auto metrics = rtx3080::run_evo_swizzle_gemm_benchmark(
-                        false, swizzle, promote, stream
+                    const std::vector<std::pair<int, int>> genomes{{swizzle, promote}};
+                    const auto measured = rtx3080::run_evo_swizzle_batch_benchmark(
+                        false, genomes, stream
                     );
-                    std::vector<rtx3080::KernelBenchmarkMetrics> single{metrics};
-                    rtx3080::write_json_report(report, profile, false, 0, single);
+                    if (measured.empty()) {
+                        std::cout << "ERR empty benchmark result" << std::endl;
+                        continue;
+                    }
+                    rtx3080::write_json_report(report, profile, false, 0, measured);
                     std::cout << "OK " << report << std::endl;
                 } catch (const std::exception& ex) {
                     std::cout << "ERR " << ex.what() << std::endl;
