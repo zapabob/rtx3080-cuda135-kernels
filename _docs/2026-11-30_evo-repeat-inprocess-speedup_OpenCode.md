@@ -119,7 +119,7 @@ git diff --check
 
 1. RTX 5060 Ti の外部負荷が消えたら `--gpus 1 --mode exact --repeats 5` を再実行し、共有版の効果と最適 genome を確定する。
 2. 2GPU 同時実行の前に `nvidia-smi --query-compute-apps` で外部プロセスの有無を確認し、汚染サンプルは破棄する（今回の19.6 s が該当）。
-3. 古い `build-cuda135/rtx3080_kernel_suite.exe` は `--evo-repeat` 非対応のため、チューナーからは `build-cuda135-multigpu` を引き続き指定する。
+3. `build-cuda135` も再ビルドして `--evo-repeat` 対応済み（下記13参照）。チューナーの既定は引き続き `build-cuda135-multigpu`。
 
 ## 12. 自己レビュー（agent-self-review-evolution）
 
@@ -128,3 +128,12 @@ git diff --check
 - **判断**: `review-only`。今回検出した問題はコード欠陥ではなく外部負荷による計測汚染で、既存の A/B ツールの除外機能で扱える。ガバナンスファイル（AGENTS.md / SOP / Skill）の変更を裏付ける反復証拠はないため更新しない。
 - **推奨（却下した更新）**: 「計測前に `nvidia-smi --query-compute-apps` を確認する」という QA 項目を共通 SOP に追加する案は、単一回の環境事象に基づく broad update となるため今回は見送り、上記「次の推奨アクション」に限定した。
 - **残留リスク**: 外部負荷の再発は検知できるが自動除外は `--max-util` 付き A/B スタディを使う場合のみ有効で、単発の exact 実行では手動確認が必要。
+
+## 13. 導入（ユーザー明示承認: コミット＋プッシュ／旧ビルド再構築）
+
+- **要求**: ユーザーから「この結果をこのPCに導入したい」を受け、選択肢の確認の上で「コミット＋プッシュ」「古い build-cuda135 も再ビルド」を実施。
+- **セキュリティ確認**: `SOP-Security.md` を適用。Asset = リポジトリと `origin/main`、Trust boundary = ローカル作業ツリー→GitHub remote、外部入力なし。差分に秘密情報・トークン・認証情報がないことを `git diff` で確認（検出はテスト文言 `benchmark token` のみ）。Git 認証情報は出力・ログに含めていない。
+- **旧ビルド更新**: `.\scripts\build-and-verify.ps1 -BuildDir build-cuda135 -Jobs 4 -SkipRun` → **RC=0**、19/19 ステップ完了、PTX監査10項目すべて through。`build-cuda135/rtx3080_kernel_suite.exe` が `--evo-repeat` 対応バイナリに更新された（ビルドディレクトリは `.gitignore` 対象）。
+- **Git反映**: `git add` → `git commit -m "feat(tuner): batch repeated evo measurements into one CUDA process"` → **commit `4333165`**（8 files changed）→ `git push origin main` → **`d2f7b45..4333165  main -> main`** 成功。`git status --short --branch` は `## main...origin/main`（差分なし）。
+- **検証**: `git diff --check` 警告なし。プッシュ後のリモート同期を確認。
+- **残留リスク**: RTX 5060 Ti の共有版効果は外部負荷のため未検証のままリモートに反映された。ドキュメント追記（本セクション）は別コミットで同期する。
