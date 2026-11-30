@@ -528,6 +528,95 @@ def evaluate_sweep(
     return {genome: samples[0] for genome, samples in grouped.items() if samples}
 
 
+class EvoDaemon:
+    """One long-lived kernel-suite process that evaluates many genomes on one GPU."""
+
+    def __init__(self, exe: Path, device: GpuDevice) -> None:
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = str(device.visible_id)
+        self.device = device
+        self.process = subprocess.Popen(
+            [str(exe), "--device", "0", "--daemon"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+
+    def evaluate(self, genome: KernelGenome, report_path: Path) -> EvalResult:
+        if self.process.stdin is None or self.process.stdout is None:
+            raise RuntimeError("Daemon streams are closed")
+        report_path.unlink(missing_ok=True)
+        started = time.perf_counter()
+        self.process.stdin.write(
+            f"{genome.swizzle_m} {genome.promote_tiles} {report_path}\n"
+        )
+        self.process.stdin.flush()
+        answer = self.process.stdout.readline().strip()
+        wall_ms = (time.perf_counter() - started) * 1000.0
+        if not answer.startswith("OK "):
+            raise RuntimeError(f"Daemon rejected request: {answer}")
+        if not report_path.exists():
+            raise RuntimeError("Daemon did not write the requested report")
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+        benchmarks = data.get("benchmarks", [])
+        if not benchmarks:
+            raise RuntimeError("Daemon report has no benchmark")
+        bench = benchmarks[0]
+        return EvalResult(
+            genome=genome,
+            tflops=float(bench["throughput"]),
+            elapsed_ms=float(bench["elapsed_ms"]),
+            max_abs_error=float(bench["max_abs_error"]),
+            passed=bool(bench["passed"]),
+            device_ordinal=self.device.ordinal,
+            device_name=self.device.name,
+            wall_ms=wall_ms,
+            returncode=0,
+        )
+
+    def close(self) -> None:
+        if self.process.stdin is not None and not self.process.stdin.closed:
+            self.process.stdin.close()
+        try:
+            self.process.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            self.process.terminate()
+            self.process.wait(timeout=5.0)
+
+
+def evaluate_daemon_batch(
+    daemons: dict[int, EvoDaemon],
+    devices: Sequence[GpuDevice],
+    work_dir: Path,
+    *,
+    repeats: int,
+    genomes: Sequence[KernelGenome] = VALID_GENOMES,
+) -> dict[tuple[KernelGenome, int], list[EvalResult]]:
+    """Run every genome on every GPU through resident daemons."""
+    grouped: dict[tuple[KernelGenome, int], list[EvalResult]] = {}
+
+    def run_device(device: GpuDevice) -> list[EvalResult]:
+        results: list[EvalResult] = []
+        daemon = daemons[device.ordinal]
+        for repeat in range(repeats):
+            for genome in genomes:
+                report = work_dir / (
+                    f"daemon_eval_d{device.visible_id}_s{genome.swizzle_m}"
+                    f"_p{genome.promote_tiles}_r{repeat}.json"
+                )
+                results.append(daemon.evaluate(genome, report))
+        return results
+
+    with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+        for results in pool.map(run_device, devices):
+            for result in results:
+                grouped.setdefault((result.genome, result.device_ordinal), []).append(result)
+    return grouped
+
+
 def _schedule_slots(
     tasks: Sequence[tuple[KernelGenome, GpuDevice]],
     devices: Sequence[GpuDevice],
@@ -697,6 +786,7 @@ def run_evolution(
     seed: int = 20261128,
     mode: str = "evolutionary",
     repeats: int = 1,
+    daemon: bool = False,
 ) -> dict[str, object]:
     """Run the evolutionary search and persist a per-device, timing-aware summary."""
     if generations < 1 or pop_size < 1 or repeats < 1:
@@ -876,15 +966,28 @@ def run_evolution(
             winner = select_best(device_results)
             if winner is None:
                 continue
-            verification_samples = evaluate_genome_repeated(
-                exe_path,
-                winner.genome,
-                work_dir,
-                device,
-                only_benchmark=only_benchmark,
-                repeats=verification_repeats,
-                timeout=timeout,
-            )
+            if daemon:
+                verifier = EvoDaemon(exe_path, device)
+                try:
+                    verification_samples = [
+                        verifier.evaluate(
+                            winner.genome,
+                            work_dir / f"daemon_verify_d{device.visible_id}_{index}.json",
+                        )
+                        for index in range(verification_repeats)
+                    ]
+                finally:
+                    verifier.close()
+            else:
+                verification_samples = evaluate_genome_repeated(
+                    exe_path,
+                    winner.genome,
+                    work_dir,
+                    device,
+                    only_benchmark=only_benchmark,
+                    repeats=verification_repeats,
+                    timeout=timeout,
+                )
             verified = merge_repeats(verification_samples)
             tolerance = max(
                 1.0,
@@ -947,6 +1050,7 @@ def run_evolution(
             "generations": generations,
             "pop_size": pop_size,
             "repeats": repeats,
+            "daemon": daemon,
         },
     }
     out_json = work_dir / "evo_search_summary.json"
@@ -1001,6 +1105,11 @@ def main() -> int:
         default="evo_swizzle",
         help="Benchmark token passed through to the suite; empty string runs the full suite",
     )
+    parser.add_argument(
+        "--daemon",
+        action="store_true",
+        help="Keep one kernel-suite process per GPU for the whole exact search",
+    )
     parser.add_argument("--timeout", type=float, default=120.0, help="Per-evaluation timeout in seconds")
     parser.add_argument("--seed", type=int, default=20261128, help="Deterministic RNG seed")
     args = parser.parse_args()
@@ -1018,6 +1127,7 @@ def main() -> int:
         seed=args.seed,
         mode=args.mode,
         repeats=args.repeats,
+        daemon=args.daemon,
     )
     return 0
 

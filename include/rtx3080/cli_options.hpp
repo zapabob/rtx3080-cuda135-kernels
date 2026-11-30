@@ -30,6 +30,8 @@ struct CliOptions {
     int evo_repeat{1};
     // Run only the Tensor Core FP32-accumulate rate probe and write a small report.
     bool probe_only{false};
+    // Read genome requests from stdin in one CUDA process to remove per-eval startup.
+    bool daemon{false};
     // Compatibility selectors from the dual-GPU Windows line.
     std::string device_pci_bus;
     bool list_kernels{false};
@@ -53,6 +55,7 @@ inline constexpr const char* kCliUsage =
     "  --evo-sweep            Run all four evo genomes in one process.\n"
     "  --evo-repeat N         Repeat the evo benchmark(s) N times in one process (1..64).\n"
     "  --probe-only           Run the Tensor Core rate probe only (requires --report).\n"
+    "  --daemon               Read 'swizzle promote report' lines from stdin.\n"
     "  --device-pci ADDRESS   Select a CUDA device by PCI bus ID.\n"
     "  --list-kernels         List runnable kernel names and exit.\n"
     "  --kernel NAME          Run one named kernel (same token set as --only).\n"
@@ -148,6 +151,7 @@ inline CliOptions parse_cli_options(int argc, const char* const* argv) {
     bool sweep_seen = false;
     bool repeat_seen = false;
     bool probe_seen = false;
+    bool daemon_seen = false;
     bool pci_seen = false;
     bool list_kernels_seen = false;
     bool kernel_seen = false;
@@ -188,6 +192,9 @@ inline CliOptions parse_cli_options(int argc, const char* const* argv) {
         } else if (arg == "--probe-only") {
             cli_detail::mark_once(probe_seen, arg);
             options.probe_only = true;
+        } else if (arg == "--daemon") {
+            cli_detail::mark_once(daemon_seen, arg);
+            options.daemon = true;
         } else if (arg == "--device-pci") {
             cli_detail::mark_once(pci_seen, arg);
             options.device_pci_bus = std::string(cli_detail::take_value(i, argc, argv, arg));
@@ -231,12 +238,21 @@ inline CliOptions parse_cli_options(int argc, const char* const* argv) {
     }
     if (options.list_devices &&
         (verify_seen || device_seen || report_seen || swizzle_seen || promote_seen || only_seen ||
-         sweep_seen || repeat_seen || probe_seen || pci_seen || list_kernels_seen || kernel_seen)) {
+         sweep_seen || repeat_seen || probe_seen || pci_seen || list_kernels_seen || kernel_seen ||
+         daemon_seen)) {
         throw std::invalid_argument("--list-devices cannot be combined with benchmark options");
     }
     if (!options.selected_kernel.empty() &&
         !is_supported_benchmark_name(kernel_name_to_only(options.selected_kernel))) {
         throw std::invalid_argument("Unknown kernel: " + options.selected_kernel);
+    }
+    if (options.daemon && repeat_seen) {
+        throw std::invalid_argument("--daemon cannot be combined with --evo-repeat");
+    }
+    if (options.daemon &&
+        (options.probe_only || !options.only_benchmark.empty() ||
+         !options.selected_kernel.empty() || options.evo_sweep)) {
+        throw std::invalid_argument("--daemon cannot be combined with benchmark selectors");
     }
     if (options.probe_only && options.report_path.empty()) {
         throw std::invalid_argument("--probe-only requires --report PATH");

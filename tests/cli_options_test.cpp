@@ -47,6 +47,7 @@ void check_defaults_and_actions() {
     require(!defaults.evo_sweep, "Default must not run the multi-genome sweep");
     require(defaults.evo_repeat == 1, "Default must measure the evo benchmark once");
     require(!defaults.probe_only, "Default must not run the rate probe only");
+    require(!defaults.daemon, "Default must not run the daemon loop");
     require(defaults.device_pci_bus.empty() && !defaults.list_kernels &&
             defaults.selected_kernel.empty(), "Default legacy selectors changed");
     require(parse({"--help"}).show_help, "--help must be recognized");
@@ -100,6 +101,13 @@ void check_values_and_supported_genomes() {
     reject({"--evo-repeat", "2", "--only", "gemm"}, "--evo-repeat requires");
     require(parse({"--probe-only", "--report", report}).probe_only,
             "--probe-only must be recognized with a report path");
+    require(parse({"--daemon"}).daemon, "--daemon must be recognized");
+    reject({"--daemon", "--daemon"}, "Duplicate option");
+    reject({"--list-devices", "--daemon"}, "cannot be combined");
+    reject({"--daemon", "--only", "gemm"}, "--daemon cannot be combined");
+    reject({"--daemon", "--evo-sweep"}, "--daemon cannot be combined");
+    reject({"--daemon", "--probe-only", "--report", report}, "--daemon cannot be combined");
+    reject({"--daemon", "--evo-repeat", "2", "--evo-sweep"}, "--daemon cannot be combined");
     require(parse({"--device-pci", "0000:04:00.0"}).device_pci_bus == "0000:04:00.0",
             "--device-pci must be preserved");
     require(parse({"--list-kernels"}).list_kernels, "--list-kernels must be recognized");
